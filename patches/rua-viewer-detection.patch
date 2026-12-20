@@ -1,5 +1,5 @@
 diff --git a/examples/typescript/viewer/server/src/server.ts b/examples/typescript/viewer/server/src/server.ts
-index 7b3604a..dfed229 100644
+index 7b3604a..369531d 100644
 --- a/examples/typescript/viewer/server/src/server.ts
 +++ b/examples/typescript/viewer/server/src/server.ts
 @@ -4,7 +4,7 @@ import { bodyLimit } from "hono/body-limit";
@@ -141,10 +141,11 @@ index 7b3604a..dfed229 100644
 +          signal: AbortSignal.timeout(1_000),
 +        }).catch(() => {});
 +
-+        const openaiModel = "gpt-4.1-mini";
++        const openaiModel = "gpt-5.4";
 +        const openaiPrompt =
-+          `Detect all visible items on the table/tray from these categories: ${classes.join(", ")}. ` +
-+          "Ignore the robot arm itself. " +
++          `Detect all visible items on the tray from these categories: ${classes.join(", ")}. ` +
++          "Ignore the robot arm itself and the empty cardboard tray border. " +
++          "Make every bounding box as TIGHT as possible around the exact visible edges of each object. " +
 +          'Return a JSON object with key "detections" containing a list of objects, each with: ' +
 +          '"label" (string), "confidence" (float 0..1), and ' +
 +          '"box_2d" ([ymin, xmin, ymax, xmax] integers normalized to 0..1000).';
@@ -160,7 +161,6 @@ index 7b3604a..dfed229 100644
 +              },
 +              body: JSON.stringify({
 +                model: openaiModel,
-+                temperature: 0.1,
 +                response_format: { type: "json_object" },
 +                messages: [
 +                  {

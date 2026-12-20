@@ -498,9 +498,8 @@ async def call_openai_detect(
         '"confidence" (float 0..1), and '
         '"box_2d" ([ymin, xmin, ymax, xmax] integers normalized to 0..1000 where 0,0 is top-left and 1000,1000 is bottom-right).'
     )
-    body = {
+    body: dict[str, Any] = {
         "model": model,
-        "temperature": 0.1,
         "response_format": {"type": "json_object"},
         "messages": [
             {
@@ -1282,7 +1281,7 @@ def main() -> None:
     parser.add_argument("--track", action="store_true", help="Enable local template-matching tracking between VLM refreshes")
     parser.add_argument("--detector", choices=["auto", "openai", "local", "gemini"], default="auto", help="Detector backend (auto prefers OpenAI -> local offline YOLOE-pf)")
     parser.add_argument("--yoloe-model", default="yoloe-11s-seg-pf.pt", help="Local offline YOLOE model file")
-    parser.add_argument("--openai-model", default="gpt-4.1-mini", help="OpenAI vision model name")
+    parser.add_argument("--openai-model", default="gpt-5.4", help="OpenAI vision model name")
     parser.add_argument("--openai-api-key", default="", help="OpenAI API key (or set OPENAI_API_KEY)")
     parser.add_argument("--model", default="gemini-3.5-flash-lite", help="Gemini model name")
     parser.add_argument("--classes", default=",".join(DEFAULT_CLASSES), help="Comma-separated target classes")
