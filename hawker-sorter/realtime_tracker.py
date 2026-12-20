@@ -490,8 +490,9 @@ async def call_openai_detect(
     b64 = base64.b64encode(buf.tobytes()).decode("ascii")
 
     prompt = (
-        f"Detect all visible items on the table/tray from these categories: {', '.join(classes)}. "
+        f"Detect all visible items on the tray from these categories: {', '.join(classes)}. "
         "Ignore the robot arm itself and the empty cardboard tray border. "
+        "Make every bounding box as TIGHT as possible around the exact visible edges of each object (no extra padding). "
         'Return a JSON object with key "detections" containing a list of objects, each with: '
         '"label" (string from the categories), '
         '"confidence" (float 0..1), and '
@@ -930,7 +931,7 @@ class RealtimeTrackerService:
                     await asyncio.sleep(15.0)
                     continue
 
-            interval = 1.5 if used_backend == "local-yoloe" else max(2.0, self.detect_interval)
+            interval = 1.5 if used_backend == "local-yoloe" else max(1.0, self.detect_interval)
             await asyncio.sleep(interval)
 
     async def consume_video_track(self, track: rtc.Track, disconnected: asyncio.Event) -> None:
@@ -955,8 +956,9 @@ class RealtimeTrackerService:
                 bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
                 self.latest_bgr = bgr
 
-                # Fast 20-30 FPS local tracking step
-                self.tracker.step(bgr)
+                # Only run local template tracker when explicitly enabled (disabled by default to avoid drift on OpenAI boxes)
+                if self.args.track:
+                    self.tracker.step(bgr)
 
                 frame_count += 1
                 now = time.perf_counter()
@@ -1276,7 +1278,8 @@ def main() -> None:
     parser.add_argument("--viewer-url", default="http://127.0.0.1:8794", help="Local RUA Viewer URL for LiveKit access token")
     parser.add_argument("--host", default="0.0.0.0", help="Host to bind downstream HTTP/WS server")
     parser.add_argument("--port", type=int, default=8795, help="Port for downstream HTTP/WS server")
-    parser.add_argument("--detect-interval", type=float, default=3.0, help="Seconds between cloud VLM label refreshes")
+    parser.add_argument("--detect-interval", type=float, default=1.5, help="Seconds between cloud VLM label refreshes")
+    parser.add_argument("--track", action="store_true", help="Enable local template-matching tracking between VLM refreshes")
     parser.add_argument("--detector", choices=["auto", "openai", "local", "gemini"], default="auto", help="Detector backend (auto prefers OpenAI -> local offline YOLOE-pf)")
     parser.add_argument("--yoloe-model", default="yoloe-11s-seg-pf.pt", help="Local offline YOLOE model file")
     parser.add_argument("--openai-model", default="gpt-4.1-mini", help="OpenAI vision model name")
