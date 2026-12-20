@@ -284,52 +284,102 @@ ZONE_STYLES: dict[str, tuple[str, tuple[int, int, int]]] = {
 }
 
 
+def normalize_zone_poly(raw: Any) -> list[list[float]] | None:
+    """Accept either a 4-point polygon [[x,y],...] or legacy [ymin,xmin,ymax,xmax] in 0..1000."""
+    if isinstance(raw, list) and len(raw) == 4:
+        if all(isinstance(v, (int, float)) for v in raw):
+            y1, x1, y2, x2 = [max(0.0, min(1000.0, float(v))) for v in raw]
+            if y2 <= y1 + 10 or x2 <= x1 + 10:
+                return None
+            return [
+                [round(x1, 1), round(y1, 1)],
+                [round(x2, 1), round(y1, 1)],
+                [round(x2, 1), round(y2, 1)],
+                [round(x1, 1), round(y2, 1)],
+            ]
+        if all(isinstance(pt, list) and len(pt) == 2 for pt in raw):
+            pts = [
+                [
+                    round(max(0.0, min(1000.0, float(pt[0]))), 1),
+                    round(max(0.0, min(1000.0, float(pt[1]))), 1),
+                ]
+                for pt in raw
+            ]
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            if (max(xs) - min(xs)) < 10 or (max(ys) - min(ys)) < 10:
+                return None
+            return pts
+    return None
+
+
+def poly_to_bbox_norm(poly: list[list[float]]) -> list[float]:
+    xs = [p[0] for p in poly]
+    ys = [p[1] for p in poly]
+    return [min(ys), min(xs), max(ys), max(xs)]
+
+
+def poly_to_px(poly: list[list[float]], w: int, h: int) -> np.ndarray:
+    return np.array(
+        [[int(round(p[0] / 1000.0 * w)), int(round(p[1] / 1000.0 * h))] for p in poly],
+        dtype=np.int32,
+    )
+
+
+def crop_with_poly(
+    bgr: np.ndarray, roi_poly: list[list[float]] | None
+) -> tuple[np.ndarray, float, float, float, float]:
+    h, w = bgr.shape[:2]
+    if not roi_poly:
+        return bgr.copy(), 0.0, 0.0, 1000.0, 1000.0
+    ry1_n, rx1_n, ry2_n, rx2_n = poly_to_bbox_norm(roi_poly)
+    cy1 = max(0, min(h - 2, int(round(ry1_n / 1000.0 * h))))
+    cx1 = max(0, min(w - 2, int(round(rx1_n / 1000.0 * w))))
+    cy2 = max(cy1 + 2, min(h, int(round(ry2_n / 1000.0 * h))))
+    cx2 = max(cx1 + 2, min(w, int(round(rx2_n / 1000.0 * w))))
+    crop = bgr[cy1:cy2, cx1:cx2].copy()
+    # Mask pixels outside the 4-point polygon so tilted edges don't leak background/arm
+    pts_full = poly_to_px(roi_poly, w, h)
+    pts_crop = pts_full - np.array([[cx1, cy1]], dtype=np.int32)
+    mask = np.zeros((crop.shape[0], crop.shape[1]), dtype=np.uint8)
+    cv2.fillPoly(mask, [pts_crop], 255)
+    crop = cv2.bitwise_and(crop, crop, mask=mask)
+    return crop, ry1_n, rx1_n, ry2_n, rx2_n
+
+
 def draw_overlay(
     bgr: np.ndarray,
     tracks: list[Track],
     fps: float,
     H: np.ndarray | None,
     last_error: str | None,
-    roi: list[float] | None = None,
-    zones: dict[str, list[float]] | None = None,
+    roi: list[list[float]] | None = None,
+    zones: dict[str, list[list[float]]] | None = None,
 ) -> np.ndarray:
     out = bgr.copy()
     h, w = out.shape[:2]
 
-    all_zones: dict[str, list[float]] = dict(zones or {})
-    if roi is not None and len(roi) == 4 and "tray" not in all_zones:
+    all_zones: dict[str, list[list[float]]] = dict(zones or {})
+    if roi is not None and "tray" not in all_zones:
         all_zones["tray"] = roi
 
-    tray_box = all_zones.get("tray")
-    if tray_box is not None and len(tray_box) == 4:
-        ry1 = max(0, min(h - 1, int(round(tray_box[0] / 1000.0 * h))))
-        rx1 = max(0, min(w - 1, int(round(tray_box[1] / 1000.0 * w))))
-        ry2 = max(0, min(h - 1, int(round(tray_box[2] / 1000.0 * h))))
-        rx2 = max(0, min(w - 1, int(round(tray_box[3] / 1000.0 * w))))
-        # Dim area outside all drawn zones slightly so active zones stand out
+    if all_zones:
         mask = np.zeros((h, w), dtype=np.uint8)
-        for zb in all_zones.values():
-            if len(zb) == 4:
-                zy1 = max(0, min(h - 1, int(round(zb[0] / 1000.0 * h))))
-                zx1 = max(0, min(w - 1, int(round(zb[1] / 1000.0 * w))))
-                zy2 = max(0, min(h - 1, int(round(zb[2] / 1000.0 * h))))
-                zx2 = max(0, min(w - 1, int(round(zb[3] / 1000.0 * w))))
-                mask[zy1:zy2, zx1:zx2] = 255
+        for zpoly in all_zones.values():
+            pts = poly_to_px(zpoly, w, h)
+            cv2.fillPoly(mask, [pts], 255)
         dimmed = (out.astype(np.float32) * 0.50).astype(np.uint8)
         out = np.where(mask[:, :, None] == 255, out, dimmed)
 
-    for zname, zb in all_zones.items():
-        if len(zb) != 4:
-            continue
+    for zname, zpoly in all_zones.items():
         title, color = ZONE_STYLES.get(zname, (zname.upper(), (255, 220, 0)))
-        zy1 = max(0, min(h - 1, int(round(zb[0] / 1000.0 * h))))
-        zx1 = max(0, min(w - 1, int(round(zb[1] / 1000.0 * w))))
-        zy2 = max(0, min(h - 1, int(round(zb[2] / 1000.0 * h))))
-        zx2 = max(0, min(w - 1, int(round(zb[3] / 1000.0 * w))))
-        cv2.rectangle(out, (zx1, zy1), (zx2, zy2), color, 2)
-        ty = zy1 - 6 if zy1 > 20 else zy1 + 16
-        cv2.putText(out, title, (zx1 + 6, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3, cv2.LINE_AA)
-        cv2.putText(out, title, (zx1 + 6, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
+        pts = poly_to_px(zpoly, w, h)
+        cv2.polylines(out, [pts], isClosed=True, color=color, thickness=2, lineType=cv2.LINE_AA)
+        tx = int(np.min(pts[:, 0])) + 6
+        ty = int(np.min(pts[:, 1]))
+        ty = ty - 6 if ty > 20 else ty + 16
+        cv2.putText(out, title, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(out, title, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
 
     for idx, tr in enumerate(tracks):
         color = PALETTE_BGR[idx % len(PALETTE_BGR)]
@@ -369,18 +419,9 @@ async def call_gemini_detect(
     api_key: str,
     model: str,
     classes: list[str],
-    roi: list[float] | None = None,
+    roi: list[list[float]] | None = None,
 ) -> tuple[list[dict[str, Any]], float]:
-    h, w = bgr.shape[:2]
-    crop = bgr
-    ry1_n, rx1_n, ry2_n, rx2_n = 0.0, 0.0, 1000.0, 1000.0
-    if roi is not None and len(roi) == 4:
-        ry1_n, rx1_n, ry2_n, rx2_n = [float(v) for v in roi]
-        cy1 = max(0, min(h - 2, int(round(ry1_n / 1000.0 * h))))
-        cx1 = max(0, min(w - 2, int(round(rx1_n / 1000.0 * w))))
-        cy2 = max(cy1 + 2, min(h, int(round(ry2_n / 1000.0 * h))))
-        cx2 = max(cx1 + 2, min(w, int(round(rx2_n / 1000.0 * w))))
-        crop = bgr[cy1:cy2, cx1:cx2]
+    crop, ry1_n, rx1_n, ry2_n, rx2_n = crop_with_poly(bgr, roi)
 
     ch, cw = crop.shape[:2]
     scale = min(1.0, 1024.0 / max(ch, cw))
@@ -468,19 +509,10 @@ async def call_openai_detect(
     api_key: str,
     model: str,
     classes: list[str],
-    roi: list[float] | None = None,
+    roi: list[list[float]] | None = None,
     candidate_boxes_norm: list[list[float]] | None = None,
 ) -> tuple[list[dict[str, Any]], float]:
-    h, w = bgr.shape[:2]
-    crop = bgr.copy()
-    ry1_n, rx1_n, ry2_n, rx2_n = 0.0, 0.0, 1000.0, 1000.0
-    if roi is not None and len(roi) == 4:
-        ry1_n, rx1_n, ry2_n, rx2_n = [float(v) for v in roi]
-        cy1 = max(0, min(h - 2, int(round(ry1_n / 1000.0 * h))))
-        cx1 = max(0, min(w - 2, int(round(rx1_n / 1000.0 * w))))
-        cy2 = max(cy1 + 2, min(h, int(round(ry2_n / 1000.0 * h))))
-        cx2 = max(cx1 + 2, min(w, int(round(rx2_n / 1000.0 * w))))
-        crop = bgr[cy1:cy2, cx1:cx2].copy()
+    crop, ry1_n, rx1_n, ry2_n, rx2_n = crop_with_poly(bgr, roi)
 
     ch, cw = crop.shape[:2]
     roi_h = max(1.0, ry2_n - ry1_n)
@@ -704,19 +736,10 @@ class LocalYoloeDetector:
         return self._model
 
     def detect_sync(
-        self, bgr: np.ndarray, roi: list[float] | None = None
+        self, bgr: np.ndarray, roi: list[list[float]] | None = None
     ) -> tuple[list[dict[str, Any]], float]:
         model = self._ensure_loaded()
-        h, w = bgr.shape[:2]
-        crop = bgr
-        ry1_n, rx1_n, ry2_n, rx2_n = 0.0, 0.0, 1000.0, 1000.0
-        if roi is not None and len(roi) == 4:
-            ry1_n, rx1_n, ry2_n, rx2_n = [float(v) for v in roi]
-            cy1 = max(0, min(h - 2, int(round(ry1_n / 1000.0 * h))))
-            cx1 = max(0, min(w - 2, int(round(rx1_n / 1000.0 * w))))
-            cy2 = max(cy1 + 2, min(h, int(round(ry2_n / 1000.0 * h))))
-            cx2 = max(cx1 + 2, min(w, int(round(rx2_n / 1000.0 * w))))
-            crop = bgr[cy1:cy2, cx1:cx2]
+        crop, ry1_n, rx1_n, ry2_n, rx2_n = crop_with_poly(bgr, roi)
 
         ch, cw = crop.shape[:2]
         crop_area = float(max(1, ch * cw))
@@ -782,8 +805,8 @@ class RealtimeTrackerService:
         self.local_detector = LocalYoloeDetector(model_path=args.yoloe_model)
         self.H = load_homography(args.homography)
         self.roi_file: Path = HERE / "roi.json"
-        self.zones: dict[str, list[float]] = self._load_zones()
-        self.roi: list[float] | None = self.zones.get("tray")
+        self.zones: dict[str, list[list[float]]] = self._load_zones()
+        self.roi: list[list[float]] | None = self.zones.get("tray")
 
         self.tracker = FastBoxTracker()
         self.latest_bgr: np.ndarray | None = None
@@ -831,25 +854,28 @@ class RealtimeTrackerService:
             self.openai_key_file.write_text(self.openai_api_key + "\n")
             os.chmod(self.openai_key_file, 0o600)
 
-    def _load_zones(self) -> dict[str, list[float]]:
+    def _load_zones(self) -> dict[str, list[list[float]]]:
         if not self.roi_file.exists():
             return {}
         try:
             data = json.loads(self.roi_file.read_text())
-            zones: dict[str, list[float]] = {}
+            zones: dict[str, list[list[float]]] = {}
             raw_zones = data.get("zones")
             if isinstance(raw_zones, dict):
                 for k, v in raw_zones.items():
-                    if isinstance(v, list) and len(v) == 4:
-                        zones[str(k)] = [float(x) for x in v]
+                    poly = normalize_zone_poly(v)
+                    if poly is not None:
+                        zones[str(k)] = poly
             raw_roi = data.get("roi")
-            if "tray" not in zones and isinstance(raw_roi, list) and len(raw_roi) == 4:
-                zones["tray"] = [float(x) for x in raw_roi]
+            if "tray" not in zones and raw_roi is not None:
+                poly = normalize_zone_poly(raw_roi)
+                if poly is not None:
+                    zones["tray"] = poly
             return zones
         except Exception:
             return {}
 
-    def _save_zones(self, zones: dict[str, list[float]]) -> None:
+    def _save_zones(self, zones: dict[str, list[list[float]]]) -> None:
         self.zones = zones
         self.roi = zones.get("tray")
         if not zones:
@@ -1062,20 +1088,21 @@ class RealtimeTrackerService:
                 )
                 self.latest_payload["zones"] = {
                     zname: {
-                        "box_2d": zb,
+                        "polygon": zpoly,
+                        "box_2d": poly_to_bbox_norm(zpoly),
                         **(
                             {
                                 "center_world_xy_mm": project_xy(
                                     self.H,
-                                    ((zb[1] + zb[3]) / 2000.0) * w,
-                                    ((zb[0] + zb[2]) / 2000.0) * h,
+                                    (sum(p[0] for p in zpoly) / 4000.0) * w,
+                                    (sum(p[1] for p in zpoly) / 4000.0) * h,
                                 )
                             }
                             if self.H is not None
                             else {}
                         ),
                     }
-                    for zname, zb in self.zones.items()
+                    for zname, zpoly in self.zones.items()
                 }
                 await self.broadcast_ws(self.latest_payload)
 
@@ -1223,12 +1250,11 @@ class RealtimeTrackerService:
             if isinstance(body.get("detect_interval"), (int, float)):
                 self.detect_interval = max(0.5, float(body["detect_interval"]))
             if "zones" in body and isinstance(body["zones"], dict):
-                next_zones: dict[str, list[float]] = {}
+                next_zones: dict[str, list[list[float]]] = {}
                 for zname, raw_box in body["zones"].items():
-                    if isinstance(raw_box, list) and len(raw_box) == 4:
-                        y1, x1, y2, x2 = [max(0.0, min(1000.0, float(v))) for v in raw_box]
-                        if y2 > y1 + 10 and x2 > x1 + 10:
-                            next_zones[str(zname)] = [round(y1, 1), round(x1, 1), round(y2, 1), round(x2, 1)]
+                    poly = normalize_zone_poly(raw_box)
+                    if poly is not None:
+                        next_zones[str(zname)] = poly
                 if next_zones.get("tray") != self.zones.get("tray"):
                     self.tracker.tracks = []
                 self._save_zones(next_zones)
@@ -1238,10 +1264,10 @@ class RealtimeTrackerService:
                 if raw_roi is None:
                     next_zones.pop("tray", None)
                     self.tracker.tracks = []
-                elif isinstance(raw_roi, list) and len(raw_roi) == 4:
-                    y1, x1, y2, x2 = [max(0.0, min(1000.0, float(v))) for v in raw_roi]
-                    if y2 > y1 + 10 and x2 > x1 + 10:
-                        next_zones["tray"] = [round(y1, 1), round(x1, 1), round(y2, 1), round(x2, 1)]
+                else:
+                    poly = normalize_zone_poly(raw_roi)
+                    if poly is not None:
+                        next_zones["tray"] = poly
                         self.tracker.tracks = []
                 self._save_zones(next_zones)
             return web.json_response(

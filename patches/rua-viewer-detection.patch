@@ -452,7 +452,7 @@ index fc1555a..b0ff898 100644
  .robot-scene {
    overflow: hidden;
 diff --git a/examples/typescript/viewer/src/features/cameras/live-cameras.tsx b/examples/typescript/viewer/src/features/cameras/live-cameras.tsx
-index 2b852eb..fff9415 100644
+index 2b852eb..c4c116d 100644
 --- a/examples/typescript/viewer/src/features/cameras/live-cameras.tsx
 +++ b/examples/typescript/viewer/src/features/cameras/live-cameras.tsx
 @@ -11,11 +11,16 @@ import {
@@ -473,7 +473,7 @@ index 2b852eb..fff9415 100644
  import { serverJson } from "../../api.js";
  import { errorMessage } from "../../errors.js";
  import { createCameraConnectionMachine } from "./camera-connection-machine.js";
-@@ -397,6 +402,168 @@ function useLatestLocalCameraFrame(
+@@ -397,6 +402,194 @@ function useLatestLocalCameraFrame(
    return frameUrl;
  }
  
@@ -529,8 +529,10 @@ index 2b852eb..fff9415 100644
 +}
 +
 +type RoiBox = [number, number, number, number]; // [ymin, xmin, ymax, xmax] in 0..1000
++type NormPoint = [number, number]; // [x, y] in 0..1000
++type ZonePoly = [NormPoint, NormPoint, NormPoint, NormPoint];
 +type ZoneKey = "tray" | "trash" | "cutlery" | "dishes";
-+type ZonesMap = Partial<Record<ZoneKey, RoiBox>>;
++type ZonesMap = Partial<Record<ZoneKey, ZonePoly>>;
 +
 +const ZONE_META: Record<ZoneKey, { label: string; title: string; color: string }> = {
 +  tray: { label: "Tray", title: "TRAY ROI", color: "#facc15" },
@@ -542,12 +544,35 @@ index 2b852eb..fff9415 100644
 +const TRAY_ROI_STORAGE_KEY = "rua.viewer.trayRoi";
 +const ZONES_STORAGE_KEY = "rua.viewer.zones";
 +
-+function isRoiBox(v: unknown): v is RoiBox {
-+  return (
-+    Array.isArray(v) &&
-+    v.length === 4 &&
-+    v.every((n) => typeof n === "number")
-+  );
++function normalizeZonePoly(v: unknown): ZonePoly | null {
++  if (!Array.isArray(v) || v.length !== 4) return null;
++  if (v.every((n) => typeof n === "number")) {
++    const [y1, x1, y2, x2] = v as RoiBox;
++    return [
++      [x1, y1],
++      [x2, y1],
++      [x2, y2],
++      [x1, y2],
++    ];
++  }
++  if (
++    v.every(
++      (pt) =>
++        Array.isArray(pt) &&
++        pt.length === 2 &&
++        typeof pt[0] === "number" &&
++        typeof pt[1] === "number",
++    )
++  ) {
++    return v as ZonePoly;
++  }
++  return null;
++}
++
++function polyToBbox(poly: ZonePoly): RoiBox {
++  const xs = poly.map((p) => p[0]);
++  const ys = poly.map((p) => p[1]);
++  return [Math.min(...ys), Math.min(...xs), Math.max(...ys), Math.max(...xs)];
 +}
 +
 +function readSavedZones(): ZonesMap {
@@ -559,7 +584,8 @@ index 2b852eb..fff9415 100644
 +    try {
 +      const parsed = JSON.parse(rawZones) as Record<string, unknown>;
 +      for (const key of ZONE_KEYS) {
-+        if (isRoiBox(parsed[key])) zones[key] = parsed[key];
++        const poly = normalizeZonePoly(parsed[key]);
++        if (poly) zones[key] = poly;
 +      }
 +    } catch {
 +      // ignore malformed storage
@@ -569,8 +595,8 @@ index 2b852eb..fff9415 100644
 +    const legacy = readBrowserStorageItemIfAvailable(storage, TRAY_ROI_STORAGE_KEY);
 +    if (legacy) {
 +      try {
-+        const parsed = JSON.parse(legacy) as unknown;
-+        if (isRoiBox(parsed)) zones.tray = parsed;
++        const poly = normalizeZonePoly(JSON.parse(legacy) as unknown);
++        if (poly) zones.tray = poly;
 +      } catch {
 +        // ignore
 +      }
@@ -642,7 +668,7 @@ index 2b852eb..fff9415 100644
  export const CameraView = memo(function CameraView({
    feed,
    showLabel,
-@@ -405,11 +572,59 @@ export const CameraView = memo(function CameraView({
+@@ -405,11 +598,58 @@ export const CameraView = memo(function CameraView({
    showLabel: boolean;
  }) {
    const video = useRef<HTMLVideoElement>(null);
@@ -663,11 +689,10 @@ index 2b852eb..fff9415 100644
 +  const [zones, setZones] = useState<ZonesMap>(() => readSavedZones());
 +  const [activeZone, setActiveZone] = useState<ZoneKey>("tray");
 +  const [drawingRoi, setDrawingRoi] = useState(false);
-+  const [draftRoi, setDraftRoi] = useState<RoiBox | null>(null);
-+  const dragStart = useRef<{ x: number; y: number } | null>(null);
++  const [draftPoints, setDraftPoints] = useState<NormPoint[]>([]);
 +  const inFlight = useRef(false);
 +  const isOverheadCamera = feed.name.includes("overhead");
-+  const roi = isOverheadCamera ? (zones.tray ?? null) : null;
++  const roi = isOverheadCamera && zones.tray ? polyToBbox(zones.tray) : null;
 +
 +  const syncZonesToTracker = useCallback((nextZones: ZonesMap) => {
 +    saveZonesToStorage(nextZones);
@@ -702,7 +727,7 @@ index 2b852eb..fff9415 100644
    useEffect(() => {
      const element = video.current;
      if (!element || !track) return;
-@@ -418,6 +633,105 @@ export const CameraView = memo(function CameraView({
+@@ -418,6 +658,105 @@ export const CameraView = memo(function CameraView({
        track.detach(element);
      };
    }, [track]);
@@ -808,7 +833,7 @@ index 2b852eb..fff9415 100644
    const label = `${cameraTitle(feed.name)} camera feed`;
    return (
      <article className="camera-view" ref={container}>
-@@ -426,13 +740,28 @@ export const CameraView = memo(function CameraView({
+@@ -426,13 +765,28 @@ export const CameraView = memo(function CameraView({
            <h3>{cameraTitle(feed.name)}</h3>
          </header>
        )}
@@ -840,7 +865,7 @@ index 2b852eb..fff9415 100644
              )}
              <Badge
                variant="destructive"
-@@ -444,15 +773,288 @@ export const CameraView = memo(function CameraView({
+@@ -444,15 +798,297 @@ export const CameraView = memo(function CameraView({
              </Badge>
            </>
          )}
@@ -856,7 +881,9 @@ index 2b852eb..fff9415 100644
 +        {mediaRect &&
 +          (detections.length > 0 ||
 +            (isOverheadCamera &&
-+              (Object.keys(zones).length > 0 || draftRoi || drawingRoi))) && (
++              (Object.keys(zones).length > 0 ||
++                draftPoints.length > 0 ||
++                drawingRoi))) && (
 +          <svg
 +            className={
 +              drawingRoi
@@ -874,115 +901,122 @@ index 2b852eb..fff9415 100644
 +            onPointerDown={(event) => {
 +              if (!drawingRoi) return;
 +              const bounds = event.currentTarget.getBoundingClientRect();
-+              const nx = Math.max(
-+                0,
-+                Math.min(1000, ((event.clientX - bounds.left) / bounds.width) * 1000),
-+              );
-+              const ny = Math.max(
-+                0,
-+                Math.min(1000, ((event.clientY - bounds.top) / bounds.height) * 1000),
-+              );
-+              dragStart.current = { x: nx, y: ny };
-+              setDraftRoi([ny, nx, ny, nx]);
-+              event.currentTarget.setPointerCapture(event.pointerId);
-+            }}
-+            onPointerMove={(event) => {
-+              if (!drawingRoi || !dragStart.current) return;
-+              const bounds = event.currentTarget.getBoundingClientRect();
-+              const nx = Math.max(
-+                0,
-+                Math.min(1000, ((event.clientX - bounds.left) / bounds.width) * 1000),
-+              );
-+              const ny = Math.max(
-+                0,
-+                Math.min(1000, ((event.clientY - bounds.top) / bounds.height) * 1000),
-+              );
-+              const start = dragStart.current;
-+              setDraftRoi([
-+                Math.min(start.y, ny),
-+                Math.min(start.x, nx),
-+                Math.max(start.y, ny),
-+                Math.max(start.x, nx),
-+              ]);
-+            }}
-+            onPointerUp={(event) => {
-+              if (!drawingRoi || !dragStart.current) return;
-+              event.currentTarget.releasePointerCapture(event.pointerId);
-+              dragStart.current = null;
-+              if (
-+                draftRoi &&
-+                draftRoi[2] - draftRoi[0] > 15 &&
-+                draftRoi[3] - draftRoi[1] > 15
-+              ) {
-+                const rounded: RoiBox = [
-+                  Math.round(draftRoi[0] * 10) / 10,
-+                  Math.round(draftRoi[1] * 10) / 10,
-+                  Math.round(draftRoi[2] * 10) / 10,
-+                  Math.round(draftRoi[3] * 10) / 10,
++              const nx =
++                Math.round(
++                  Math.max(
++                    0,
++                    Math.min(
++                      1000,
++                      ((event.clientX - bounds.left) / bounds.width) * 1000,
++                    ),
++                  ) * 10,
++                ) / 10;
++              const ny =
++                Math.round(
++                  Math.max(
++                    0,
++                    Math.min(
++                      1000,
++                      ((event.clientY - bounds.top) / bounds.height) * 1000,
++                    ),
++                  ) * 10,
++                ) / 10;
++              const nextPts = [...draftPoints, [nx, ny] as NormPoint];
++              if (nextPts.length >= 4) {
++                const poly: ZonePoly = [
++                  nextPts[0]!,
++                  nextPts[1]!,
++                  nextPts[2]!,
++                  nextPts[3]!,
 +                ];
-+                syncZonesToTracker({ ...zones, [activeZone]: rounded });
-+                setDetectMeta(`${ZONE_META[activeZone].title} saved`);
++                syncZonesToTracker({ ...zones, [activeZone]: poly });
++                setDetectMeta(`${ZONE_META[activeZone].title} saved (4-pt)`);
++                setDraftPoints([]);
++                setDrawingRoi(false);
++              } else {
++                setDraftPoints(nextPts);
 +              }
-+              setDraftRoi(null);
-+              setDrawingRoi(false);
 +            }}
 +          >
 +            {isOverheadCamera &&
 +              ZONE_KEYS.map((zkey) => {
-+              const box =
-+                drawingRoi && zkey === activeZone && draftRoi
-+                  ? draftRoi
-+                  : zones[zkey];
-+              if (!box) return null;
-+              const meta = ZONE_META[zkey];
-+              const rx = (box[1] / 1000) * mediaRect.width;
-+              const ry = (box[0] / 1000) * mediaRect.height;
-+              const rw = Math.max(
-+                1,
-+                ((box[3] - box[1]) / 1000) * mediaRect.width,
-+              );
-+              const rh = Math.max(
-+                1,
-+                ((box[2] - box[0]) / 1000) * mediaRect.height,
-+              );
-+              const ty = ry > 16 ? ry - 4 : ry + 14;
++                if (drawingRoi && zkey === activeZone) return null;
++                const poly = zones[zkey];
++                if (!poly) return null;
++                const meta = ZONE_META[zkey];
++                const ptsPx = poly.map(([px, py]) => [
++                  (px / 1000) * mediaRect.width,
++                  (py / 1000) * mediaRect.height,
++                ]);
++                const pointsAttr = ptsPx
++                  .map(([px, py]) => `${px},${py}`)
++                  .join(" ");
++                const minX = Math.min(...ptsPx.map((p) => p[0]!));
++                const minY = Math.min(...ptsPx.map((p) => p[1]!));
++                const ty = minY > 16 ? minY - 4 : minY + 14;
++                return (
++                  <g key={zkey}>
++                    <polygon
++                      points={pointsAttr}
++                      fill={meta.color}
++                      fillOpacity={0.08}
++                      stroke={meta.color}
++                      strokeWidth={2}
++                      strokeDasharray="6 4"
++                    />
++                    <text
++                      x={minX + 4}
++                      y={ty}
++                      fill="#000000"
++                      stroke="#000000"
++                      strokeWidth={3}
++                      paintOrder="stroke"
++                      fontSize={11}
++                      fontWeight={700}
++                    >
++                      {meta.title}
++                    </text>
++                    <text
++                      x={minX + 4}
++                      y={ty}
++                      fill={meta.color}
++                      fontSize={11}
++                      fontWeight={700}
++                    >
++                      {meta.title}
++                    </text>
++                  </g>
++                );
++              })}
++            {isOverheadCamera && drawingRoi && draftPoints.length > 0 && (() => {
++              const meta = ZONE_META[activeZone];
++              const ptsPx = draftPoints.map(([px, py]) => [
++                (px / 1000) * mediaRect.width,
++                (py / 1000) * mediaRect.height,
++              ]);
++              const pointsAttr = ptsPx.map(([px, py]) => `${px},${py}`).join(" ");
 +              return (
-+                <g key={zkey}>
-+                  <rect
-+                    x={rx}
-+                    y={ry}
-+                    width={rw}
-+                    height={rh}
-+                    fill={meta.color}
-+                    fillOpacity={0.08}
-+                    stroke={meta.color}
-+                    strokeWidth={2}
-+                    strokeDasharray="6 4"
-+                  />
-+                  <text
-+                    x={rx + 4}
-+                    y={ty}
-+                    fill="#000000"
-+                    stroke="#000000"
-+                    strokeWidth={3}
-+                    paintOrder="stroke"
-+                    fontSize={11}
-+                    fontWeight={700}
-+                  >
-+                    {meta.title}
-+                  </text>
-+                  <text
-+                    x={rx + 4}
-+                    y={ty}
-+                    fill={meta.color}
-+                    fontSize={11}
-+                    fontWeight={700}
-+                  >
-+                    {meta.title}
-+                  </text>
++                <g>
++                  {ptsPx.length >= 2 && (
++                    <polyline
++                      points={pointsAttr}
++                      fill="none"
++                      stroke={meta.color}
++                      strokeWidth={2}
++                      strokeDasharray="6 4"
++                    />
++                  )}
++                  {ptsPx.map(([px, py], i) => (
++                    <g key={i}>
++                      <circle cx={px} cy={py} r={5} fill={meta.color} stroke="#000" strokeWidth={1.5} />
++                      <text x={(px ?? 0) + 7} y={(py ?? 0) - 4} fill={meta.color} stroke="#000" strokeWidth={2.5} paintOrder="stroke" fontSize={11} fontWeight={700}>
++                        {i + 1}
++                      </text>
++                    </g>
++                  ))}
 +                </g>
 +              );
-+            })}
++            })()}
 +            {detections.map((det, idx) => {
 +              const color = BOX_COLORS[idx % BOX_COLORS.length] ?? "#2ecc71";
 +              const [ymin, xmin, ymax, xmax] = det.box_2d;
@@ -1074,13 +1108,13 @@ index 2b852eb..fff9415 100644
 +                variant={drawingRoi ? "default" : "outline"}
 +                onClick={() => {
 +                  updateMediaRect();
-+                  setDraftRoi(null);
++                  setDraftPoints([]);
 +                  setDrawingRoi((prev) => !prev);
 +                }}
 +              >
 +                {drawingRoi
-+                  ? `Drag ${ZONE_META[activeZone].label}…`
-+                  : `Draw ${ZONE_META[activeZone].label}`}
++                  ? `Click ${draftPoints.length + 1}/4…`
++                  : `Draw ${ZONE_META[activeZone].label} (4pt)`}
 +              </Button>
 +              {Object.keys(zones).length > 0 && (
 +                <Button
