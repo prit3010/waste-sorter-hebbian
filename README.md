@@ -1,11 +1,31 @@
 # waste-sorter-hebbian
 
-Prompt files that teach a [Hebbian RUA](https://github.com/Hebbian-Robotics/rua)
+Prompt files, sorting skills, real-time vision tracking, and tray calibration that teach a [Hebbian RUA](https://github.com/Hebbian-Robotics/rua)
 agent to clear a food tray with an SO-101 arm: remove food residue from each plate,
 bowl or burger box, throw it into a trash bin, then throw the container away.
 
 They plug into the RUA browser viewer. You type the task in the viewer as usual,
 starting it with `/clear-tray`.
+
+## Real-Time Vision, Multi-Zone ROI, Calibration & Fast Python Skills (`hawker-sorter/`)
+
+In addition to the TypeScript prompt loader and sorting skills, `hawker-sorter/` adds:
+- `hawker-sorter/realtime_tracker.py` & `hawker-sorter/run_tracker.sh` — Auto-restarting real-time hybrid tracker (15–30 FPS local template-correlation tracker + background Gemini 3.5 Flash Lite with `503`/`429` fallback). Subscribes to LiveKit `overhead`, publishes the shared annotated `overhead_detected` camera back to RUA Cloud LiveKit, and serves downstream JSON (`GET :8795/detections/latest`, `WS :8795/detections/stream`, `POST :8795/config`, `POST :8795/restart`).
+- `hawker-sorter/calibrate_tray.py` — 4-corner Tray ROI homography (`record-tray` / `from-json` -> `homography.json`), bin release points (`record-bins` -> `bins.json`), custom park/home pose (`record-home` -> `home.json`), and top-down reachability check (`check`).
+- `hawker-sorter/skills/` (`scene_map.py`, `arm.py`, `pick.py`, `place.py`, `sort.py`) — Fast batched `rua job run` pick/place/sort skills with safety guards (`Z >= 5 mm`, reach `<= 270 mm`) and offline unit tests (`hawker-sorter/tests/test_skills.py`).
+- `patches/rua-viewer-detection.patch` — Viewer patch adding `POST /api/detect`, interactive overhead-only **Tray / Trash / Cutlery / Dishes** ROI drawing, browser **Reset** tracker button, and automatic injection of live detections + zones into `POST /api/runs`.
+
+Quickstart for `hawker-sorter/`:
+```sh
+cd hawker-sorter
+uv sync
+uv run python -m unittest discover -s tests -v   # offline unit tests
+./run_tracker.sh                                 # real-time overhead -> overhead_detected + :8795 API
+uv run python calibrate_tray.py record-tray      # 4-corner tray homography
+uv run python calibrate_tray.py record-bins      # trash / cutlery / dishes release points
+uv run python calibrate_tray.py record-home      # custom home/park pose
+uv run python -m skills.sort --dry-run           # preview fast calibrated sort
+```
 
 ## Sort one item with the viewer
 

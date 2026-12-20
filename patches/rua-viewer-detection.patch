@@ -1,0 +1,1043 @@
+diff --git a/examples/typescript/viewer/server/src/server.ts b/examples/typescript/viewer/server/src/server.ts
+index 7b3604a..8aa6067 100644
+--- a/examples/typescript/viewer/server/src/server.ts
++++ b/examples/typescript/viewer/server/src/server.ts
+@@ -4,7 +4,7 @@ import { bodyLimit } from "hono/body-limit";
+ import { cors } from "hono/cors";
+ import { HTTPException } from "hono/http-exception";
+ import { streamSSE } from "hono/streaming";
+-import type { ZodType } from "zod";
++import { type ZodType, z } from "zod";
+ import { PROVIDERS } from "../../../agent/src/providers/types.js";
+ import {
+   MAX_RUN_REQUEST_BYTES,
+@@ -23,6 +23,31 @@ import {
+ 
+ const RUN_STREAM_HEARTBEAT_MILLISECONDS = 10_000;
+ 
++const DEFAULT_DETECT_CLASSES = [
++  "spoon",
++  "fork",
++  "chopsticks",
++  "plate",
++  "bowl",
++  "cup",
++  "food container",
++  "tissue",
++  "food rubbish",
++  "liquid spill",
++];
++
++const detectRequestSchema = z.object({
++  image_base64: z.string().min(1),
++  classes: z.array(z.string().min(1)).optional(),
++  model: z.string().min(1).optional(),
++});
++
++const rawDetectionSchema = z.object({
++  label: z.string(),
++  confidence: z.number().optional(),
++  box_2d: z.tuple([z.number(), z.number(), z.number(), z.number()]),
++});
++
+ export interface AppOptions {
+   manager: RunManager;
+   allowedOrigins: string[];
+@@ -51,6 +76,203 @@ export function createApp({
+   });
+ 
+   app.get("/api/health", (context) => context.json({ ok: true }));
++  app.post("/api/tracker/config", async (context) => {
++    const raw = await context.req.text();
++    try {
++      const resp = await fetch("http://127.0.0.1:8795/config", {
++        method: "POST",
++        headers: { "Content-Type": "application/json" },
++        body: raw,
++        signal: AbortSignal.timeout(3_000),
++      });
++      const text = await resp.text();
++      return new Response(text, {
++        status: resp.status,
++        headers: { "Content-Type": "application/json" },
++      });
++    } catch {
++      return context.json(
++        { detail: "Real-time tracker service (:8795) is not running." },
++        503,
++      );
++    }
++  });
++  app.post("/api/tracker/restart", async (context) => {
++    try {
++      const resp = await fetch("http://127.0.0.1:8795/restart", {
++        method: "POST",
++        signal: AbortSignal.timeout(3_000),
++      });
++      const text = await resp.text();
++      return new Response(text, {
++        status: resp.status,
++        headers: { "Content-Type": "application/json" },
++      });
++    } catch {
++      return context.json(
++        { detail: "Real-time tracker service (:8795) is not running." },
++        503,
++      );
++    }
++  });
++  app.post(
++    "/api/detect",
++    bodyLimit({
++      maxSize: 10 * 1024 * 1024,
++      onError: (context) =>
++        context.json({ detail: "Image payload is too large." }, 413),
++    }),
++    async (context) => {
++      const body = await readJson(context.req.json(), detectRequestSchema);
++      if (!body.success) return context.json({ detail: body.detail }, 400);
++      const apiKey =
++        context.req.header("X-Model-Api-Key")?.trim() ||
++        process.env["GEMINI_API_KEY"]?.trim() ||
++        process.env["GOOGLE_API_KEY"]?.trim();
++      const base64Data = body.data.image_base64.replace(
++        /^data:image\/[a-zA-Z+]+;base64,/,
++        "",
++      );
++
++      async function tryLocalOfflineDetect(): Promise<Response | null> {
++        try {
++          const localResp = await fetch("http://127.0.0.1:8795/detect", {
++            method: "POST",
++            headers: { "Content-Type": "application/json" },
++            body: JSON.stringify({ image_base64: base64Data }),
++            signal: AbortSignal.timeout(10_000),
++          });
++          if (localResp.ok) {
++            return new Response(await localResp.text(), {
++              status: 200,
++              headers: { "Content-Type": "application/json" },
++            });
++          }
++        } catch {
++          // Local tracker offline
++        }
++        return null;
++      }
++
++      if (!apiKey) {
++        const local = await tryLocalOfflineDetect();
++        if (local) return local;
++        return context.json(
++          {
++            detail:
++              "Gemini API key not configured and local offline detector (:8795) is unavailable.",
++          },
++          400,
++        );
++      }
++      // Best-effort sync Gemini key to the local real-time tracker service if running.
++      void fetch("http://127.0.0.1:8795/config", {
++        method: "POST",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({ api_key: apiKey }),
++        signal: AbortSignal.timeout(1_000),
++      }).catch(() => {});
++      const classes =
++        body.data.classes && body.data.classes.length > 0
++          ? body.data.classes
++          : DEFAULT_DETECT_CLASSES;
++      const model = body.data.model ?? "gemini-3.5-flash-lite";
++      const prompt =
++        `Detect all visible items on the table/tray from these categories: ${classes.join(", ")}. ` +
++        "Ignore the robot arm itself. " +
++        'Return a JSON array of objects, each with keys: "label" (string), ' +
++        '"confidence" (float 0..1), and "box_2d" ([ymin, xmin, ymax, xmax] normalized to 0..1000). ' +
++        "Return ONLY valid JSON.";
++
++      const started = performance.now();
++      const modelsToTry =
++        model === "gemini-3.5-flash-lite"
++          ? [model, "gemini-3.5-flash"]
++          : [model];
++      let response: Response | null = null;
++      let usedModel = model;
++      let lastErrorText = "";
++      for (const candidate of modelsToTry) {
++        usedModel = candidate;
++        const attempt = await fetch(
++          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidate)}:generateContent?key=${encodeURIComponent(apiKey)}`,
++          {
++            method: "POST",
++            headers: { "Content-Type": "application/json" },
++            body: JSON.stringify({
++              contents: [
++                {
++                  parts: [
++                    {
++                      inline_data: {
++                        mime_type: "image/jpeg",
++                        data: base64Data,
++                      },
++                    },
++                    { text: prompt },
++                  ],
++                },
++              ],
++              generationConfig: {
++                temperature: 0.1,
++                responseMimeType: "application/json",
++              },
++            }),
++          },
++        );
++        if (attempt.ok) {
++          response = attempt;
++          break;
++        }
++        lastErrorText = `Gemini API error (${attempt.status}): ${(await attempt.text()).slice(0, 300)}`;
++        if (attempt.status !== 429 && attempt.status !== 503) {
++          return context.json({ detail: lastErrorText }, 502);
++        }
++      }
++      const inferenceMs = Math.round(performance.now() - started);
++      if (!response) {
++        const local = await tryLocalOfflineDetect();
++        if (local) return local;
++        return context.json({ detail: lastErrorText }, 502);
++      }
++      const payload = (await response.json()) as {
++        candidates?: Array<{
++          content?: { parts?: Array<{ text?: string }> };
++        }>;
++      };
++      const text = payload.candidates?.[0]?.content?.parts?.[0]?.text ?? "[]";
++      let parsedRaw: unknown;
++      try {
++        parsedRaw = JSON.parse(text);
++      } catch {
++        return context.json(
++          { detail: "Gemini returned non-JSON detection output." },
++          502,
++        );
++      }
++      const items = Array.isArray(parsedRaw)
++        ? parsedRaw
++        : typeof parsedRaw === "object" && parsedRaw !== null
++          ? ((parsedRaw as Record<string, unknown>)["detections"] ??
++            (parsedRaw as Record<string, unknown>)["objects"] ??
++            [])
++          : [];
++      const detections = (Array.isArray(items) ? items : [])
++        .map((item) => rawDetectionSchema.safeParse(item))
++        .filter((result) => result.success)
++        .map((result, index) => ({
++          id: index + 1,
++          label: result.data.label,
++          confidence: Math.round((result.data.confidence ?? 0.9) * 1000) / 1000,
++          box_2d: result.data.box_2d,
++        }));
++      return context.json({
++        model: usedModel,
++        inference_ms: inferenceMs,
++        detections,
++      });
++    },
++  );
+   app.get("/api/model-providers", (context) =>
+     context.json(
+       PROVIDERS.map((provider) => ({
+@@ -74,10 +296,54 @@ export function createApp({
+     async (context) => {
+       const body = await readJson(context.req.json(), runRequestSchema);
+       if (!body.success) return context.json({ detail: body.detail }, 400);
+-      return context.json(
+-        manager.start(body.data, context.req.header("X-Model-Api-Key")),
+-        201,
+-      );
++      const headerKey = context.req.header("X-Model-Api-Key");
++      if (body.data.settings.provider === "gemini" && headerKey?.trim()) {
++        void fetch("http://127.0.0.1:8795/config", {
++          method: "POST",
++          headers: { "Content-Type": "application/json" },
++          body: JSON.stringify({ api_key: headerKey.trim() }),
++          signal: AbortSignal.timeout(1_000),
++        }).catch(() => {});
++      }
++      let runRequest = body.data;
++      try {
++        const detResp = await fetch("http://127.0.0.1:8795/detections/latest", {
++          signal: AbortSignal.timeout(800),
++        });
++        if (detResp.ok) {
++          const detData = (await detResp.json()) as {
++            detections?: Array<Record<string, unknown>>;
++            zones?: Record<string, unknown>;
++            source_camera?: string;
++          };
++          const hasDetections = Boolean(
++            detData.detections && detData.detections.length > 0,
++          );
++          const hasZones = Boolean(
++            detData.zones && Object.keys(detData.zones).length > 0,
++          );
++          if (hasDetections || hasZones) {
++            const extraParts: string[] = [];
++            if (hasZones) {
++              extraParts.push(
++                `[ACTIVE ZONES (box_2d is [ymin,xmin,ymax,xmax] 0..1000)]:\n${JSON.stringify(detData.zones)}`,
++              );
++            }
++            if (hasDetections) {
++              extraParts.push(
++                `[LIVE REAL-TIME TRAY DETECTIONS from ${detData.source_camera ?? "overhead"} camera (box_2d is [ymin,xmin,ymax,xmax] 0..1000)]:\n${JSON.stringify(detData.detections)}`,
++              );
++            }
++            runRequest = {
++              ...body.data,
++              task: `${body.data.task}\n\n${extraParts.join("\n\n")}`,
++            };
++          }
++        }
++      } catch {
++        // Real-time tracker not running; proceed with original task.
++      }
++      return context.json(manager.start(runRequest, headerKey), 201);
+     },
+   );
+   app.post("/api/runs/:id/stop", (context) =>
+diff --git a/examples/typescript/viewer/src/app/workspace.css b/examples/typescript/viewer/src/app/workspace.css
+index fc1555a..b0ff898 100644
+--- a/examples/typescript/viewer/src/app/workspace.css
++++ b/examples/typescript/viewer/src/app/workspace.css
+@@ -173,15 +173,50 @@ h3 {
+   top: 8px;
+   left: 8px;
+ }
+-.camera-picture button {
++.camera-picture .camera-detect-overlay {
++  position: absolute;
++  pointer-events: none;
++  overflow: visible;
++}
++.camera-picture .camera-roi-drawing {
++  pointer-events: auto;
++  cursor: crosshair;
++  touch-action: none;
++}
++.camera-picture .camera-detect-status {
++  position: absolute;
++  top: 8px;
++  left: 8px;
++  max-width: calc(100% - 16px);
++  padding: 4px 8px;
++  border-radius: 6px;
++  font-size: 12px;
++  background: var(--media-control);
++  color: var(--media-ink);
++  pointer-events: none;
++}
++.camera-picture .camera-detect-error {
++  background: rgba(185, 28, 28, 0.9);
++  color: #ffffff;
++}
++.camera-picture .camera-controls {
+   position: absolute;
+   right: 8px;
+   bottom: 8px;
++  display: flex;
++  flex-wrap: wrap;
++  justify-content: flex-end;
++  gap: 6px;
++  align-items: center;
++}
++.camera-picture .camera-controls button,
++.camera-picture .camera-controls .camera-zone-select {
+   padding: 5px 8px;
+   font-size: 12px;
+   background: var(--media-control);
+   color: var(--media-ink);
+   border: 0;
++  border-radius: 6px;
+ }
+ .robot-scene {
+   overflow: hidden;
+diff --git a/examples/typescript/viewer/src/features/cameras/live-cameras.tsx b/examples/typescript/viewer/src/features/cameras/live-cameras.tsx
+index 2b852eb..cdce69f 100644
+--- a/examples/typescript/viewer/src/features/cameras/live-cameras.tsx
++++ b/examples/typescript/viewer/src/features/cameras/live-cameras.tsx
+@@ -11,11 +11,16 @@ import {
+   Track,
+ } from "livekit-client";
+ import { TriangleAlertIcon } from "lucide-react";
+-import { memo, useEffect, useRef, useState } from "react";
++import { memo, useCallback, useEffect, useRef, useState } from "react";
+ import { createActor } from "xstate";
+ import { z } from "zod";
+ import { Badge } from "@/components/ui/badge.js";
+ import { Button } from "@/components/ui/button.js";
++import {
++  browserStorageIfAvailable,
++  readBrowserStorageItemIfAvailable,
++  writeBrowserStorageItemIfAvailable,
++} from "@/lib/browser-storage.js";
+ import { serverJson } from "../../api.js";
+ import { errorMessage } from "../../errors.js";
+ import { createCameraConnectionMachine } from "./camera-connection-machine.js";
+@@ -397,6 +402,168 @@ function useLatestLocalCameraFrame(
+   return frameUrl;
+ }
+ 
++type DetectionBox = {
++  id: number;
++  label: string;
++  confidence: number;
++  box_2d: [number, number, number, number];
++};
++
++type MediaRect = {
++  left: number;
++  top: number;
++  width: number;
++  height: number;
++};
++
++const BOX_COLORS = [
++  "#2ecc71",
++  "#3498db",
++  "#e74c3c",
++  "#f1c40f",
++  "#9b59b6",
++  "#1abc9c",
++  "#e67e22",
++];
++
++function computeContainedRect(
++  containerWidth: number,
++  containerHeight: number,
++  mediaWidth: number,
++  mediaHeight: number,
++): MediaRect | null {
++  if (
++    containerWidth <= 0 ||
++    containerHeight <= 0 ||
++    mediaWidth <= 0 ||
++    mediaHeight <= 0
++  )
++    return null;
++  const scale = Math.min(
++    containerWidth / mediaWidth,
++    containerHeight / mediaHeight,
++  );
++  const width = mediaWidth * scale;
++  const height = mediaHeight * scale;
++  return {
++    left: (containerWidth - width) / 2,
++    top: (containerHeight - height) / 2,
++    width,
++    height,
++  };
++}
++
++type RoiBox = [number, number, number, number]; // [ymin, xmin, ymax, xmax] in 0..1000
++type ZoneKey = "tray" | "trash" | "cutlery" | "dishes";
++type ZonesMap = Partial<Record<ZoneKey, RoiBox>>;
++
++const ZONE_META: Record<ZoneKey, { label: string; title: string; color: string }> = {
++  tray: { label: "Tray", title: "TRAY ROI", color: "#facc15" },
++  trash: { label: "Trash", title: "TRASH BIN", color: "#ef4444" },
++  cutlery: { label: "Cutlery", title: "CUTLERY BIN", color: "#38bdf8" },
++  dishes: { label: "Dishes", title: "DISHES ZONE", color: "#22c55e" },
++};
++const ZONE_KEYS: ZoneKey[] = ["tray", "trash", "cutlery", "dishes"];
++const TRAY_ROI_STORAGE_KEY = "rua.viewer.trayRoi";
++const ZONES_STORAGE_KEY = "rua.viewer.zones";
++
++function isRoiBox(v: unknown): v is RoiBox {
++  return (
++    Array.isArray(v) &&
++    v.length === 4 &&
++    v.every((n) => typeof n === "number")
++  );
++}
++
++function readSavedZones(): ZonesMap {
++  const storage = browserStorageIfAvailable("localStorage");
++  if (!storage) return {};
++  const zones: ZonesMap = {};
++  const rawZones = readBrowserStorageItemIfAvailable(storage, ZONES_STORAGE_KEY);
++  if (rawZones) {
++    try {
++      const parsed = JSON.parse(rawZones) as Record<string, unknown>;
++      for (const key of ZONE_KEYS) {
++        if (isRoiBox(parsed[key])) zones[key] = parsed[key];
++      }
++    } catch {
++      // ignore malformed storage
++    }
++  }
++  if (!zones.tray) {
++    const legacy = readBrowserStorageItemIfAvailable(storage, TRAY_ROI_STORAGE_KEY);
++    if (legacy) {
++      try {
++        const parsed = JSON.parse(legacy) as unknown;
++        if (isRoiBox(parsed)) zones.tray = parsed;
++      } catch {
++        // ignore
++      }
++    }
++  }
++  return zones;
++}
++
++function saveZonesToStorage(zones: ZonesMap): void {
++  const storage = browserStorageIfAvailable("localStorage");
++  if (!storage) return;
++  if (Object.keys(zones).length === 0) {
++    storage.removeItem(ZONES_STORAGE_KEY);
++    storage.removeItem(TRAY_ROI_STORAGE_KEY);
++  } else {
++    writeBrowserStorageItemIfAvailable(
++      storage,
++      ZONES_STORAGE_KEY,
++      JSON.stringify(zones),
++    );
++    if (zones.tray) {
++      writeBrowserStorageItemIfAvailable(
++        storage,
++        TRAY_ROI_STORAGE_KEY,
++        JSON.stringify(zones.tray),
++      );
++    } else {
++      storage.removeItem(TRAY_ROI_STORAGE_KEY);
++    }
++  }
++}
++
++function captureElementJpeg(
++  element: HTMLVideoElement | HTMLImageElement | null,
++  roi: RoiBox | null = null,
++): string | null {
++  if (!element) return null;
++  const naturalWidth =
++    element instanceof HTMLVideoElement
++      ? element.videoWidth
++      : element.naturalWidth;
++  const naturalHeight =
++    element instanceof HTMLVideoElement
++      ? element.videoHeight
++      : element.naturalHeight;
++  if (naturalWidth <= 0 || naturalHeight <= 0) return null;
++  let sx = 0;
++  let sy = 0;
++  let sw = naturalWidth;
++  let sh = naturalHeight;
++  if (roi) {
++    const [ry1, rx1, ry2, rx2] = roi;
++    sx = Math.max(0, Math.floor((rx1 / 1000) * naturalWidth));
++    sy = Math.max(0, Math.floor((ry1 / 1000) * naturalHeight));
++    sw = Math.max(2, Math.round(((rx2 - rx1) / 1000) * naturalWidth));
++    sh = Math.max(2, Math.round(((ry2 - ry1) / 1000) * naturalHeight));
++  }
++  const maxDim = 1024;
++  const scale = Math.min(1, maxDim / Math.max(sw, sh));
++  const canvas = document.createElement("canvas");
++  canvas.width = Math.round(sw * scale);
++  canvas.height = Math.round(sh * scale);
++  const ctx = canvas.getContext("2d");
++  if (!ctx) return null;
++  ctx.drawImage(element, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
++  return canvas.toDataURL("image/jpeg", 0.82);
++}
++
+ export const CameraView = memo(function CameraView({
+   feed,
+   showLabel,
+@@ -405,11 +572,59 @@ export const CameraView = memo(function CameraView({
+   showLabel: boolean;
+ }) {
+   const video = useRef<HTMLVideoElement>(null);
++  const image = useRef<HTMLImageElement>(null);
++  const picture = useRef<HTMLDivElement>(null);
+   const container = useRef<HTMLElement>(null);
+   const track = feed.kind === "room" ? feed.track : undefined;
+   const localFrameUrl = useLatestLocalCameraFrame(
+     feed.kind === "local" ? feed.name : undefined,
+   );
++
++  const [detections, setDetections] = useState<DetectionBox[]>([]);
++  const [detecting, setDetecting] = useState(false);
++  const [autoDetect, setAutoDetect] = useState(false);
++  const [detectMeta, setDetectMeta] = useState<string | null>(null);
++  const [detectError, setDetectError] = useState<string | null>(null);
++  const [mediaRect, setMediaRect] = useState<MediaRect | null>(null);
++  const [zones, setZones] = useState<ZonesMap>(() => readSavedZones());
++  const [activeZone, setActiveZone] = useState<ZoneKey>("tray");
++  const [drawingRoi, setDrawingRoi] = useState(false);
++  const [draftRoi, setDraftRoi] = useState<RoiBox | null>(null);
++  const dragStart = useRef<{ x: number; y: number } | null>(null);
++  const inFlight = useRef(false);
++  const isOverheadCamera = feed.name.includes("overhead");
++  const roi = isOverheadCamera ? (zones.tray ?? null) : null;
++
++  const syncZonesToTracker = useCallback((nextZones: ZonesMap) => {
++    saveZonesToStorage(nextZones);
++    setZones(nextZones);
++    void fetch("/api/tracker/config", {
++      method: "POST",
++      headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({ zones: nextZones }),
++    }).catch(() => {});
++  }, []);
++
++  const updateMediaRect = useCallback(() => {
++    const box = picture.current;
++    const media = feed.kind === "room" ? video.current : image.current;
++    if (!box || !media) return;
++    const naturalWidth =
++      media instanceof HTMLVideoElement ? media.videoWidth : media.naturalWidth;
++    const naturalHeight =
++      media instanceof HTMLVideoElement
++        ? media.videoHeight
++        : media.naturalHeight;
++    setMediaRect(
++      computeContainedRect(
++        box.clientWidth,
++        box.clientHeight,
++        naturalWidth,
++        naturalHeight,
++      ),
++    );
++  }, [feed.kind]);
++
+   useEffect(() => {
+     const element = video.current;
+     if (!element || !track) return;
+@@ -418,6 +633,97 @@ export const CameraView = memo(function CameraView({
+       track.detach(element);
+     };
+   }, [track]);
++
++  useEffect(() => {
++    const box = picture.current;
++    if (!box) return;
++    updateMediaRect();
++    const observer = new ResizeObserver(updateMediaRect);
++    observer.observe(box);
++    return () => observer.disconnect();
++  }, [updateMediaRect]);
++
++  const runDetect = useCallback(async () => {
++    if (inFlight.current) return;
++    const media = feed.kind === "room" ? video.current : image.current;
++    const activeRoi = roi;
++    const jpeg = captureElementJpeg(media, activeRoi);
++    if (!jpeg) {
++      setDetectError("Waiting for video frame…");
++      return;
++    }
++    updateMediaRect();
++    inFlight.current = true;
++    setDetecting(true);
++    setDetectError(null);
++    try {
++      const storage = browserStorageIfAvailable("localStorage");
++      const geminiKey =
++        storage === null
++          ? undefined
++          : (readBrowserStorageItemIfAvailable(
++              storage,
++              "rua.viewer.keys.gemini",
++            ) ?? undefined);
++      const response = await fetch("/api/detect", {
++        method: "POST",
++        headers: {
++          "Content-Type": "application/json",
++          ...(geminiKey ? { "X-Model-Api-Key": geminiKey } : {}),
++        },
++        body: JSON.stringify({ image_base64: jpeg }),
++      });
++      const body = (await response.json()) as {
++        detail?: string;
++        inference_ms?: number;
++        detections?: DetectionBox[];
++      };
++      if (!response.ok) {
++        throw new Error(body.detail ?? `HTTP ${response.status}`);
++      }
++      const rawNext = body.detections ?? [];
++      const next = activeRoi
++        ? rawNext.map((det) => {
++            const [ry1, rx1, ry2, rx2] = activeRoi;
++            const [by1, bx1, by2, bx2] = det.box_2d;
++            const rh = ry2 - ry1;
++            const rw = rx2 - rx1;
++            return {
++              ...det,
++              box_2d: [
++                ry1 + (by1 / 1000) * rh,
++                rx1 + (bx1 / 1000) * rw,
++                ry1 + (by2 / 1000) * rh,
++                rx1 + (bx2 / 1000) * rw,
++              ] as RoiBox,
++            };
++          })
++        : rawNext;
++      setDetections(next);
++      setDetectMeta(
++        `${next.length} ${next.length === 1 ? "item" : "items"} · ${body.inference_ms ?? 0}ms${activeRoi ? " (ROI)" : ""}`,
++      );
++    } catch (error: unknown) {
++      const msg = errorMessage(error, "Detection failed.");
++      setDetectError(msg);
++      if (msg.includes("not configured")) {
++        setAutoDetect(false);
++      }
++    } finally {
++      inFlight.current = false;
++      setDetecting(false);
++    }
++  }, [feed.kind, roi, updateMediaRect]);
++
++  useEffect(() => {
++    if (!autoDetect) return;
++    void runDetect();
++    const timer = window.setInterval(() => {
++      void runDetect();
++    }, 3_000);
++    return () => window.clearInterval(timer);
++  }, [autoDetect, runDetect]);
++
+   const label = `${cameraTitle(feed.name)} camera feed`;
+   return (
+     <article className="camera-view" ref={container}>
+@@ -426,13 +732,28 @@ export const CameraView = memo(function CameraView({
+           <h3>{cameraTitle(feed.name)}</h3>
+         </header>
+       )}
+-      <div className="camera-picture">
++      <div className="camera-picture" ref={picture}>
+         {feed.kind === "room" ? (
+-          <video ref={video} autoPlay muted playsInline aria-label={label} />
++          <video
++            ref={video}
++            autoPlay
++            muted
++            playsInline
++            aria-label={label}
++            onLoadedMetadata={updateMediaRect}
++            onResize={updateMediaRect}
++          />
+         ) : (
+           <>
+             {localFrameUrl && (
+-              <img src={localFrameUrl} alt={label} width={640} height={360} />
++              <img
++                ref={image}
++                src={localFrameUrl}
++                alt={label}
++                width={640}
++                height={360}
++                onLoad={updateMediaRect}
++              />
+             )}
+             <Badge
+               variant="destructive"
+@@ -444,15 +765,288 @@ export const CameraView = memo(function CameraView({
+             </Badge>
+           </>
+         )}
+-        <Button
+-          variant="outline"
+-          onClick={() => {
+-            if (document.fullscreenElement) void document.exitFullscreen();
+-            else void container.current?.requestFullscreen();
+-          }}
+-        >
+-          Fullscreen
+-        </Button>
++        {mediaRect &&
++          (detections.length > 0 ||
++            (isOverheadCamera &&
++              (Object.keys(zones).length > 0 || draftRoi || drawingRoi))) && (
++          <svg
++            className={
++              drawingRoi
++                ? "camera-detect-overlay camera-roi-drawing"
++                : "camera-detect-overlay"
++            }
++            style={{
++              left: `${mediaRect.left}px`,
++              top: `${mediaRect.top}px`,
++              width: `${mediaRect.width}px`,
++              height: `${mediaRect.height}px`,
++            }}
++            viewBox={`0 0 ${mediaRect.width} ${mediaRect.height}`}
++            aria-label="Detected objects and zones overlay"
++            onPointerDown={(event) => {
++              if (!drawingRoi) return;
++              const bounds = event.currentTarget.getBoundingClientRect();
++              const nx = Math.max(
++                0,
++                Math.min(1000, ((event.clientX - bounds.left) / bounds.width) * 1000),
++              );
++              const ny = Math.max(
++                0,
++                Math.min(1000, ((event.clientY - bounds.top) / bounds.height) * 1000),
++              );
++              dragStart.current = { x: nx, y: ny };
++              setDraftRoi([ny, nx, ny, nx]);
++              event.currentTarget.setPointerCapture(event.pointerId);
++            }}
++            onPointerMove={(event) => {
++              if (!drawingRoi || !dragStart.current) return;
++              const bounds = event.currentTarget.getBoundingClientRect();
++              const nx = Math.max(
++                0,
++                Math.min(1000, ((event.clientX - bounds.left) / bounds.width) * 1000),
++              );
++              const ny = Math.max(
++                0,
++                Math.min(1000, ((event.clientY - bounds.top) / bounds.height) * 1000),
++              );
++              const start = dragStart.current;
++              setDraftRoi([
++                Math.min(start.y, ny),
++                Math.min(start.x, nx),
++                Math.max(start.y, ny),
++                Math.max(start.x, nx),
++              ]);
++            }}
++            onPointerUp={(event) => {
++              if (!drawingRoi || !dragStart.current) return;
++              event.currentTarget.releasePointerCapture(event.pointerId);
++              dragStart.current = null;
++              if (
++                draftRoi &&
++                draftRoi[2] - draftRoi[0] > 15 &&
++                draftRoi[3] - draftRoi[1] > 15
++              ) {
++                const rounded: RoiBox = [
++                  Math.round(draftRoi[0] * 10) / 10,
++                  Math.round(draftRoi[1] * 10) / 10,
++                  Math.round(draftRoi[2] * 10) / 10,
++                  Math.round(draftRoi[3] * 10) / 10,
++                ];
++                syncZonesToTracker({ ...zones, [activeZone]: rounded });
++                setDetectMeta(`${ZONE_META[activeZone].title} saved`);
++              }
++              setDraftRoi(null);
++              setDrawingRoi(false);
++            }}
++          >
++            {isOverheadCamera &&
++              ZONE_KEYS.map((zkey) => {
++              const box =
++                drawingRoi && zkey === activeZone && draftRoi
++                  ? draftRoi
++                  : zones[zkey];
++              if (!box) return null;
++              const meta = ZONE_META[zkey];
++              const rx = (box[1] / 1000) * mediaRect.width;
++              const ry = (box[0] / 1000) * mediaRect.height;
++              const rw = Math.max(
++                1,
++                ((box[3] - box[1]) / 1000) * mediaRect.width,
++              );
++              const rh = Math.max(
++                1,
++                ((box[2] - box[0]) / 1000) * mediaRect.height,
++              );
++              const ty = ry > 16 ? ry - 4 : ry + 14;
++              return (
++                <g key={zkey}>
++                  <rect
++                    x={rx}
++                    y={ry}
++                    width={rw}
++                    height={rh}
++                    fill={meta.color}
++                    fillOpacity={0.08}
++                    stroke={meta.color}
++                    strokeWidth={2}
++                    strokeDasharray="6 4"
++                  />
++                  <text
++                    x={rx + 4}
++                    y={ty}
++                    fill="#000000"
++                    stroke="#000000"
++                    strokeWidth={3}
++                    paintOrder="stroke"
++                    fontSize={11}
++                    fontWeight={700}
++                  >
++                    {meta.title}
++                  </text>
++                  <text
++                    x={rx + 4}
++                    y={ty}
++                    fill={meta.color}
++                    fontSize={11}
++                    fontWeight={700}
++                  >
++                    {meta.title}
++                  </text>
++                </g>
++              );
++            })}
++            {detections.map((det, idx) => {
++              const color = BOX_COLORS[idx % BOX_COLORS.length] ?? "#2ecc71";
++              const [ymin, xmin, ymax, xmax] = det.box_2d;
++              const x = (xmin / 1000) * mediaRect.width;
++              const y = (ymin / 1000) * mediaRect.height;
++              const width = Math.max(1, ((xmax - xmin) / 1000) * mediaRect.width);
++              const height = Math.max(
++                1,
++                ((ymax - ymin) / 1000) * mediaRect.height,
++              );
++              const cx = x + width / 2;
++              const cy = y + height / 2;
++              const labelY = y > 18 ? y - 5 : y + 14;
++              const tag = `#${det.id} ${det.label} ${Math.round(det.confidence * 100)}%`;
++              return (
++                <g key={`${det.id}-${det.label}`}>
++                  <rect
++                    x={x}
++                    y={y}
++                    width={width}
++                    height={height}
++                    fill={color}
++                    fillOpacity={0.14}
++                    stroke={color}
++                    strokeWidth={2}
++                  />
++                  <circle cx={cx} cy={cy} r={3.5} fill={color} />
++                  <text
++                    x={x + 3}
++                    y={labelY}
++                    fill="#000000"
++                    stroke="#000000"
++                    strokeWidth={3.5}
++                    paintOrder="stroke"
++                    fontSize={12}
++                    fontWeight={600}
++                  >
++                    {tag}
++                  </text>
++                  <text
++                    x={x + 3}
++                    y={labelY}
++                    fill="#ffffff"
++                    fontSize={12}
++                    fontWeight={600}
++                  >
++                    {tag}
++                  </text>
++                </g>
++              );
++            })}
++          </svg>
++        )}
++        {(detectMeta || detectError) && (
++          <div
++            className={
++              detectError
++                ? "camera-detect-status camera-detect-error"
++                : "camera-detect-status"
++            }
++          >
++            {detectError ?? detectMeta}
++          </div>
++        )}
++        <div className="camera-controls">
++          <Button
++            variant="outline"
++            disabled={detecting}
++            onClick={() => void runDetect()}
++          >
++            {detecting ? "Detecting…" : "Detect"}
++          </Button>
++          {isOverheadCamera && (
++            <>
++              <select
++                className="camera-zone-select"
++                aria-label="Zone to draw"
++                value={activeZone}
++                onChange={(event) => setActiveZone(event.target.value as ZoneKey)}
++              >
++                {ZONE_KEYS.map((zkey) => (
++                  <option key={zkey} value={zkey}>
++                    {ZONE_META[zkey].label}
++                    {zones[zkey] ? " ✓" : ""}
++                  </option>
++                ))}
++              </select>
++              <Button
++                variant={drawingRoi ? "default" : "outline"}
++                onClick={() => {
++                  updateMediaRect();
++                  setDraftRoi(null);
++                  setDrawingRoi((prev) => !prev);
++                }}
++              >
++                {drawingRoi
++                  ? `Drag ${ZONE_META[activeZone].label}…`
++                  : `Draw ${ZONE_META[activeZone].label}`}
++              </Button>
++              {Object.keys(zones).length > 0 && (
++                <Button
++                  variant="outline"
++                  onClick={() => {
++                    syncZonesToTracker({});
++                    setDetectMeta("All zones cleared");
++                  }}
++                >
++                  Clear Zones
++                </Button>
++              )}
++            </>
++          )}
++          <Button
++            variant={autoDetect ? "default" : "outline"}
++            onClick={() => setAutoDetect((prev) => !prev)}
++          >
++            {autoDetect ? "Auto: On" : "Auto"}
++          </Button>
++          {isOverheadCamera && (
++            <Button
++              variant="outline"
++              title="Restart real-time overhead_detected stream"
++              onClick={() => {
++                void fetch("/api/tracker/restart", { method: "POST" })
++                  .then(() => setDetectMeta("Restarting tracker…"))
++                  .catch(() => setDetectError("Tracker (:8795) not running"));
++              }}
++            >
++              Reset
++            </Button>
++          )}
++          {detections.length > 0 && (
++            <Button
++              variant="outline"
++              onClick={() => {
++                setDetections([]);
++                setDetectMeta(null);
++              }}
++            >
++              Clear
++            </Button>
++          )}
++          <Button
++            variant="outline"
++            onClick={() => {
++              if (document.fullscreenElement) void document.exitFullscreen();
++              else void container.current?.requestFullscreen();
++            }}
++          >
++            Fullscreen
++          </Button>
++        </div>
+       </div>
+     </article>
+   );
