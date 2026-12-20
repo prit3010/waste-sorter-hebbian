@@ -71,7 +71,12 @@ class SceneMap:
             rdata = json.loads(r_path.read_text())
             for zname, zb in (rdata.get("zones") or {}).items():
                 if isinstance(zb, list) and len(zb) == 4:
-                    zones[str(zname)] = [float(v) for v in zb]
+                    if all(isinstance(v, (int, float)) for v in zb):
+                        zones[str(zname)] = [float(v) for v in zb]
+                    elif all(isinstance(pt, list) and len(pt) == 2 for pt in zb):
+                        xs = [float(pt[0]) for pt in zb]
+                        ys = [float(pt[1]) for pt in zb]
+                        zones[str(zname)] = [min(ys), min(xs), max(ys), max(xs)]
 
         return cls(H=H, frame_size=frame_size, bins=bins, zones=zones, arm_name=arm_name)
 
