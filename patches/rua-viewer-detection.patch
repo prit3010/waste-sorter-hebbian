@@ -1,5 +1,5 @@
 diff --git a/examples/typescript/viewer/server/src/server.ts b/examples/typescript/viewer/server/src/server.ts
-index 7b3604a..8aa6067 100644
+index 7b3604a..dfed229 100644
 --- a/examples/typescript/viewer/server/src/server.ts
 +++ b/examples/typescript/viewer/server/src/server.ts
 @@ -4,7 +4,7 @@ import { bodyLimit } from "hono/body-limit";
@@ -43,7 +43,7 @@ index 7b3604a..8aa6067 100644
  export interface AppOptions {
    manager: RunManager;
    allowedOrigins: string[];
-@@ -51,6 +76,203 @@ export function createApp({
+@@ -51,6 +76,285 @@ export function createApp({
    });
  
    app.get("/api/health", (context) => context.json({ ok: true }));
@@ -96,6 +96,9 @@ index 7b3604a..8aa6067 100644
 +    async (context) => {
 +      const body = await readJson(context.req.json(), detectRequestSchema);
 +      if (!body.success) return context.json({ detail: body.detail }, 400);
++      const openaiKey =
++        context.req.header("X-OpenAI-Api-Key")?.trim() ||
++        process.env["OPENAI_API_KEY"]?.trim();
 +      const apiKey =
 +        context.req.header("X-Model-Api-Key")?.trim() ||
 +        process.env["GEMINI_API_KEY"]?.trim() ||
@@ -104,6 +107,10 @@ index 7b3604a..8aa6067 100644
 +        /^data:image\/[a-zA-Z+]+;base64,/,
 +        "",
 +      );
++      const classes =
++        body.data.classes && body.data.classes.length > 0
++          ? body.data.classes
++          : DEFAULT_DETECT_CLASSES;
 +
 +      async function tryLocalOfflineDetect(): Promise<Response | null> {
 +        try {
@@ -125,13 +132,92 @@ index 7b3604a..8aa6067 100644
 +        return null;
 +      }
 +
++      // Sync OpenAI key to the local real-time tracker if present and prefer OpenAI vision
++      if (openaiKey) {
++        void fetch("http://127.0.0.1:8795/config", {
++          method: "POST",
++          headers: { "Content-Type": "application/json" },
++          body: JSON.stringify({ openai_api_key: openaiKey }),
++          signal: AbortSignal.timeout(1_000),
++        }).catch(() => {});
++
++        const openaiModel = "gpt-4.1-mini";
++        const openaiPrompt =
++          `Detect all visible items on the table/tray from these categories: ${classes.join(", ")}. ` +
++          "Ignore the robot arm itself. " +
++          'Return a JSON object with key "detections" containing a list of objects, each with: ' +
++          '"label" (string), "confidence" (float 0..1), and ' +
++          '"box_2d" ([ymin, xmin, ymax, xmax] integers normalized to 0..1000).';
++        const t0 = performance.now();
++        try {
++          const oaResp = await fetch(
++            "https://api.openai.com/v1/chat/completions",
++            {
++              method: "POST",
++              headers: {
++                Authorization: `Bearer ${openaiKey}`,
++                "Content-Type": "application/json",
++              },
++              body: JSON.stringify({
++                model: openaiModel,
++                temperature: 0.1,
++                response_format: { type: "json_object" },
++                messages: [
++                  {
++                    role: "user",
++                    content: [
++                      { type: "text", text: openaiPrompt },
++                      {
++                        type: "image_url",
++                        image_url: {
++                          url: `data:image/jpeg;base64,${base64Data}`,
++                          detail: "high",
++                        },
++                      },
++                    ],
++                  },
++                ],
++              }),
++              signal: AbortSignal.timeout(20_000),
++            },
++          );
++          if (oaResp.ok) {
++            const oaJson = (await oaResp.json()) as {
++              choices?: Array<{ message?: { content?: string } }>;
++            };
++            const content = oaJson.choices?.[0]?.message?.content ?? "{}";
++            const parsed = JSON.parse(content) as Record<string, unknown>;
++            const rawList = Array.isArray(parsed)
++              ? parsed
++              : (parsed["detections"] ?? parsed["objects"] ?? []);
++            const detections = (Array.isArray(rawList) ? rawList : [])
++              .map((item) => rawDetectionSchema.safeParse(item))
++              .filter((r) => r.success)
++              .map((r, index) => ({
++                id: index + 1,
++                label: r.data.label,
++                confidence:
++                  Math.round((r.data.confidence ?? 0.9) * 1000) / 1000,
++                box_2d: r.data.box_2d,
++              }));
++            return context.json({
++              model: openaiModel,
++              inference_ms: Math.round(performance.now() - t0),
++              detections,
++            });
++          }
++        } catch {
++          // Fall through to Gemini / local offline detector
++        }
++      }
++
 +      if (!apiKey) {
 +        const local = await tryLocalOfflineDetect();
 +        if (local) return local;
 +        return context.json(
 +          {
 +            detail:
-+              "Gemini API key not configured and local offline detector (:8795) is unavailable.",
++              "No OpenAI/Gemini API key configured and local offline detector (:8795) is unavailable.",
 +          },
 +          400,
 +        );
@@ -143,10 +229,6 @@ index 7b3604a..8aa6067 100644
 +        body: JSON.stringify({ api_key: apiKey }),
 +        signal: AbortSignal.timeout(1_000),
 +      }).catch(() => {});
-+      const classes =
-+        body.data.classes && body.data.classes.length > 0
-+          ? body.data.classes
-+          : DEFAULT_DETECT_CLASSES;
 +      const model = body.data.model ?? "gemini-3.5-flash-lite";
 +      const prompt =
 +        `Detect all visible items on the table/tray from these categories: ${classes.join(", ")}. ` +
@@ -247,7 +329,7 @@ index 7b3604a..8aa6067 100644
    app.get("/api/model-providers", (context) =>
      context.json(
        PROVIDERS.map((provider) => ({
-@@ -74,10 +296,54 @@ export function createApp({
+@@ -74,10 +378,61 @@ export function createApp({
      async (context) => {
        const body = await readJson(context.req.json(), runRequestSchema);
        if (!body.success) return context.json({ detail: body.detail }, 400);
@@ -256,7 +338,14 @@ index 7b3604a..8aa6067 100644
 -        201,
 -      );
 +      const headerKey = context.req.header("X-Model-Api-Key");
-+      if (body.data.settings.provider === "gemini" && headerKey?.trim()) {
++      if (body.data.settings.provider === "openai" && headerKey?.trim()) {
++        void fetch("http://127.0.0.1:8795/config", {
++          method: "POST",
++          headers: { "Content-Type": "application/json" },
++          body: JSON.stringify({ openai_api_key: headerKey.trim() }),
++          signal: AbortSignal.timeout(1_000),
++        }).catch(() => {});
++      } else if (body.data.settings.provider === "gemini" && headerKey?.trim()) {
 +        void fetch("http://127.0.0.1:8795/config", {
 +          method: "POST",
 +          headers: { "Content-Type": "application/json" },
@@ -363,7 +452,7 @@ index fc1555a..b0ff898 100644
  .robot-scene {
    overflow: hidden;
 diff --git a/examples/typescript/viewer/src/features/cameras/live-cameras.tsx b/examples/typescript/viewer/src/features/cameras/live-cameras.tsx
-index 2b852eb..cdce69f 100644
+index 2b852eb..fff9415 100644
 --- a/examples/typescript/viewer/src/features/cameras/live-cameras.tsx
 +++ b/examples/typescript/viewer/src/features/cameras/live-cameras.tsx
 @@ -11,11 +11,16 @@ import {
@@ -613,7 +702,7 @@ index 2b852eb..cdce69f 100644
    useEffect(() => {
      const element = video.current;
      if (!element || !track) return;
-@@ -418,6 +633,97 @@ export const CameraView = memo(function CameraView({
+@@ -418,6 +633,105 @@ export const CameraView = memo(function CameraView({
        track.detach(element);
      };
    }, [track]);
@@ -642,6 +731,13 @@ index 2b852eb..cdce69f 100644
 +    setDetectError(null);
 +    try {
 +      const storage = browserStorageIfAvailable("localStorage");
++      const openaiKey =
++        storage === null
++          ? undefined
++          : (readBrowserStorageItemIfAvailable(
++              storage,
++              "rua.viewer.keys.openai",
++            ) ?? undefined);
 +      const geminiKey =
 +        storage === null
 +          ? undefined
@@ -653,6 +749,7 @@ index 2b852eb..cdce69f 100644
 +        method: "POST",
 +        headers: {
 +          "Content-Type": "application/json",
++          ...(openaiKey ? { "X-OpenAI-Api-Key": openaiKey } : {}),
 +          ...(geminiKey ? { "X-Model-Api-Key": geminiKey } : {}),
 +        },
 +        body: JSON.stringify({ image_base64: jpeg }),
@@ -711,7 +808,7 @@ index 2b852eb..cdce69f 100644
    const label = `${cameraTitle(feed.name)} camera feed`;
    return (
      <article className="camera-view" ref={container}>
-@@ -426,13 +732,28 @@ export const CameraView = memo(function CameraView({
+@@ -426,13 +740,28 @@ export const CameraView = memo(function CameraView({
            <h3>{cameraTitle(feed.name)}</h3>
          </header>
        )}
@@ -743,7 +840,7 @@ index 2b852eb..cdce69f 100644
              )}
              <Badge
                variant="destructive"
-@@ -444,15 +765,288 @@ export const CameraView = memo(function CameraView({
+@@ -444,15 +773,288 @@ export const CameraView = memo(function CameraView({
              </Badge>
            </>
          )}

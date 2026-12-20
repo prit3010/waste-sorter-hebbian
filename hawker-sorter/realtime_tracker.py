@@ -462,6 +462,102 @@ async def call_gemini_detect(
     return valid, elapsed_ms
 
 
+async def call_openai_detect(
+    session: aiohttp.ClientSession,
+    bgr: np.ndarray,
+    api_key: str,
+    model: str,
+    classes: list[str],
+    roi: list[float] | None = None,
+) -> tuple[list[dict[str, Any]], float]:
+    h, w = bgr.shape[:2]
+    crop = bgr
+    ry1_n, rx1_n, ry2_n, rx2_n = 0.0, 0.0, 1000.0, 1000.0
+    if roi is not None and len(roi) == 4:
+        ry1_n, rx1_n, ry2_n, rx2_n = [float(v) for v in roi]
+        cy1 = max(0, min(h - 2, int(round(ry1_n / 1000.0 * h))))
+        cx1 = max(0, min(w - 2, int(round(rx1_n / 1000.0 * w))))
+        cy2 = max(cy1 + 2, min(h, int(round(ry2_n / 1000.0 * h))))
+        cx2 = max(cx1 + 2, min(w, int(round(rx2_n / 1000.0 * w))))
+        crop = bgr[cy1:cy2, cx1:cx2]
+
+    ch, cw = crop.shape[:2]
+    scale = min(1.0, 1024.0 / max(ch, cw))
+    resized = cv2.resize(crop, (int(round(cw * scale)), int(round(ch * scale)))) if scale < 1.0 else crop
+    ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+    if not ok:
+        raise RuntimeError("Failed to encode JPEG frame")
+    b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+
+    prompt = (
+        f"Detect all visible items on the table/tray from these categories: {', '.join(classes)}. "
+        "Ignore the robot arm itself and the empty cardboard tray border. "
+        'Return a JSON object with key "detections" containing a list of objects, each with: '
+        '"label" (string from the categories), '
+        '"confidence" (float 0..1), and '
+        '"box_2d" ([ymin, xmin, ymax, xmax] integers normalized to 0..1000 where 0,0 is top-left and 1000,1000 is bottom-right).'
+    )
+    body = {
+        "model": model,
+        "temperature": 0.1,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"},
+                    },
+                ],
+            }
+        ],
+    }
+    t0 = time.perf_counter()
+    async with session.post(
+        "https://api.openai.com/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json=body,
+        timeout=aiohttp.ClientTimeout(total=20),
+    ) as resp:
+        text = await resp.text()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if resp.status != 200:
+            raise RuntimeError(f"OpenAI {resp.status}: {text[:200]}")
+        payload = json.loads(text)
+
+    raw_text = payload["choices"][0]["message"]["content"]
+    raw = json.loads(raw_text)
+    items = raw.get("detections", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    valid: list[dict[str, Any]] = []
+    roi_h = ry2_n - ry1_n
+    roi_w = rx2_n - rx1_n
+    for item in items if isinstance(items, list) else []:
+        box = item.get("box_2d")
+        raw_label = str(item.get("label", "")).strip()
+        if not raw_label or not any(ch.isalpha() for ch in raw_label):
+            continue
+        if isinstance(box, list) and len(box) == 4:
+            by1, bx1, by2, bx2 = [max(0.0, min(1000.0, float(v))) for v in box]
+            if by2 <= by1 + 5 or bx2 <= bx1 + 5:
+                continue
+            mapped = [
+                ry1_n + (by1 / 1000.0) * roi_h,
+                rx1_n + (bx1 / 1000.0) * roi_w,
+                ry1_n + (by2 / 1000.0) * roi_h,
+                rx1_n + (bx2 / 1000.0) * roi_w,
+            ]
+            valid.append(
+                {
+                    "label": raw_label,
+                    "confidence": float(item.get("confidence", 0.9)),
+                    "box_2d": mapped,
+                }
+            )
+    return valid, elapsed_ms
+
+
 def get_rua_camera_invite(camera_name: str) -> tuple[str, str]:
     rua_bin = "/home/quan/.local/bin/rua"
     if not Path(rua_bin).exists():
@@ -593,16 +689,23 @@ class RealtimeTrackerService:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.key_file: Path = HERE / ".gemini_key"
+        self.openai_key_file: Path = HERE / ".openai_key"
         self.api_key: str = (
             args.api_key
             or os.environ.get("GEMINI_API_KEY", "")
             or os.environ.get("GOOGLE_API_KEY", "")
-            or self._load_api_key()
+            or self._load_key_file(self.key_file)
+        ).strip()
+        self.openai_api_key: str = (
+            args.openai_api_key
+            or os.environ.get("OPENAI_API_KEY", "")
+            or self._load_key_file(self.openai_key_file)
         ).strip()
         self.classes: list[str] = [c.strip() for c in args.classes.split(",") if c.strip()]
         self.detect_interval: float = args.detect_interval
         self.detector_mode: str = args.detector
         self.model: str = args.model
+        self.openai_model: str = args.openai_model
         self.local_detector = LocalYoloeDetector(model_path=args.yoloe_model)
         self.H = load_homography(args.homography)
         self.roi_file: Path = HERE / "roi.json"
@@ -635,11 +738,11 @@ class RealtimeTrackerService:
         self._restart_requested = asyncio.Event()
         self._stop = asyncio.Event()
 
-    def _load_api_key(self) -> str:
-        if not self.key_file.exists():
+    def _load_key_file(self, path: Path) -> str:
+        if not path.exists():
             return ""
         try:
-            return self.key_file.read_text().strip()
+            return path.read_text().strip()
         except Exception:
             return ""
 
@@ -648,6 +751,12 @@ class RealtimeTrackerService:
         if self.api_key:
             self.key_file.write_text(self.api_key + "\n")
             os.chmod(self.key_file, 0o600)
+
+    def _save_openai_key(self, key: str) -> None:
+        self.openai_api_key = key.strip()
+        if self.openai_api_key:
+            self.openai_key_file.write_text(self.openai_api_key + "\n")
+            os.chmod(self.openai_key_file, 0o600)
 
     def _load_zones(self) -> dict[str, list[float]]:
         if not self.roi_file.exists():
@@ -756,9 +865,18 @@ class RealtimeTrackerService:
                         self.local_detector.detect_sync, frame_copy, self.roi
                     )
                     used_backend = "local-yoloe"
+                elif self.detector_mode == "openai":
+                    if not self.openai_api_key:
+                        self.last_error = "Set OPENAI_API_KEY or save OpenAI key in Viewer Settings"
+                        await asyncio.sleep(1.0)
+                        continue
+                    detections, ms = await call_openai_detect(
+                        http, frame_copy, self.openai_api_key, self.openai_model, self.classes, self.roi
+                    )
+                    used_backend = f"openai:{self.openai_model}"
                 elif self.detector_mode == "gemini":
                     if not self.api_key:
-                        self.last_error = "Set GEMINI_API_KEY or switch to --detector local"
+                        self.last_error = "Set GEMINI_API_KEY or switch to --detector auto"
                         await asyncio.sleep(1.0)
                         continue
                     detections, ms = await call_gemini_detect(
@@ -766,15 +884,20 @@ class RealtimeTrackerService:
                     )
                     used_backend = "gemini"
                 else:
-                    # auto: try Gemini if key is set, automatically fall back to local offline YOLOE on 429/503
-                    try:
-                        if not self.api_key:
-                            raise RuntimeError("no_key")
-                        detections, ms = await call_gemini_detect(
-                            http, frame_copy, self.api_key, self.model, self.classes, self.roi
-                        )
-                        used_backend = "gemini"
-                    except Exception:
+                    # auto: prefer OpenAI if key is set, else local offline YOLOE-pf
+                    if self.openai_api_key:
+                        try:
+                            detections, ms = await call_openai_detect(
+                                http, frame_copy, self.openai_api_key, self.openai_model, self.classes, self.roi
+                            )
+                            used_backend = f"openai:{self.openai_model}"
+                        except Exception as err:
+                            print(f"[openai] error ({err}); falling back to local-yoloe", flush=True)
+                            detections, ms = await asyncio.to_thread(
+                                self.local_detector.detect_sync, frame_copy, self.roi
+                            )
+                            used_backend = "local-yoloe"
+                    else:
                         detections, ms = await asyncio.to_thread(
                             self.local_detector.detect_sync, frame_copy, self.roi
                         )
@@ -807,7 +930,7 @@ class RealtimeTrackerService:
                     await asyncio.sleep(15.0)
                     continue
 
-            interval = 1.5 if self.detector_mode == "local" else max(1.0, self.detect_interval)
+            interval = 1.5 if used_backend == "local-yoloe" else max(2.0, self.detect_interval)
             await asyncio.sleep(interval)
 
     async def consume_video_track(self, track: rtc.Track, disconnected: asyncio.Event) -> None:
@@ -988,6 +1111,8 @@ class RealtimeTrackerService:
                     "fps": round(self.fps, 1),
                     "track_count": len(self.tracker.tracks),
                     "has_api_key": bool(self.api_key),
+                    "has_openai_key": bool(self.openai_api_key),
+                    "detector_mode": self.detector_mode,
                     "roi": self.roi,
                     "zones": self.zones,
                     "last_detect_ms": self.last_detect_ms,
@@ -1006,6 +1131,11 @@ class RealtimeTrackerService:
             if isinstance(body.get("api_key"), str) and body["api_key"].strip():
                 self._save_api_key(body["api_key"].strip())
                 self.last_error = None
+            if isinstance(body.get("openai_api_key"), str) and body["openai_api_key"].strip():
+                self._save_openai_key(body["openai_api_key"].strip())
+                self.last_error = None
+            if isinstance(body.get("detector"), str) and body["detector"] in ("auto", "openai", "gemini", "local"):
+                self.detector_mode = body["detector"]
             if isinstance(body.get("classes"), list) and body["classes"]:
                 self.classes = [str(c).strip() for c in body["classes"] if str(c).strip()]
             if isinstance(body.get("detect_interval"), (int, float)):
@@ -1146,9 +1276,11 @@ def main() -> None:
     parser.add_argument("--viewer-url", default="http://127.0.0.1:8794", help="Local RUA Viewer URL for LiveKit access token")
     parser.add_argument("--host", default="0.0.0.0", help="Host to bind downstream HTTP/WS server")
     parser.add_argument("--port", type=int, default=8795, help="Port for downstream HTTP/WS server")
-    parser.add_argument("--detect-interval", type=float, default=6.0, help="Seconds between Gemini label refreshes")
-    parser.add_argument("--detector", choices=["local", "gemini", "auto"], default="local", help="Detector backend (default: local offline YOLOE-pf)")
+    parser.add_argument("--detect-interval", type=float, default=3.0, help="Seconds between cloud VLM label refreshes")
+    parser.add_argument("--detector", choices=["auto", "openai", "local", "gemini"], default="auto", help="Detector backend (auto prefers OpenAI -> local offline YOLOE-pf)")
     parser.add_argument("--yoloe-model", default="yoloe-11s-seg-pf.pt", help="Local offline YOLOE model file")
+    parser.add_argument("--openai-model", default="gpt-4.1-mini", help="OpenAI vision model name")
+    parser.add_argument("--openai-api-key", default="", help="OpenAI API key (or set OPENAI_API_KEY)")
     parser.add_argument("--model", default="gemini-3.5-flash-lite", help="Gemini model name")
     parser.add_argument("--classes", default=",".join(DEFAULT_CLASSES), help="Comma-separated target classes")
     parser.add_argument("--api-key", default="", help="Gemini API key (or set GEMINI_API_KEY)")
