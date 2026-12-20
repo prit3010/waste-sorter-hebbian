@@ -87,6 +87,7 @@ def sort_one(
     detections: list[dict[str, Any]],
     frame_size: tuple[int, int] | None,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> SkillResult:
     available_bins = set(scene_map.bins.keys()) | set(scene_map.zones.keys())
     choice = select_next_item(detections, available_bins)
@@ -95,6 +96,28 @@ def sort_one(
 
     det, bin_name = choice
     label = str(det.get("label", "item"))
+
+    if confirm and not dry_run:
+        try:
+            x, y = scene_map.resolve_target_xy(det, frame_size=frame_size)
+            pos_str = f"[{x:.1f}, {y:.1f}] mm"
+        except Exception:
+            pos_str = str(det.get("box_2d"))
+        bin_pos = scene_map.bin_position_mm(bin_name)
+        ans = (
+            input(
+                f"\nNext move: PICK '{label}' (conf={det.get('confidence', 0):.2f}) at {pos_str} "
+                f"-> PLACE in '{bin_name}' ({bin_pos} mm).\n"
+                "Press Enter to confirm, 's' to skip, or 'q' to quit: "
+            )
+            .strip()
+            .lower()
+        )
+        if ans == "q":
+            return SkillResult(True, "cancelled", "Cancelled by user.")
+        if ans == "s":
+            return SkillResult(True, "skipped", f"Skipped {label} by user.")
+
     pick_res = pick(
         arm,
         scene_map,
@@ -126,6 +149,12 @@ def main() -> None:
     parser.add_argument("--mock", action="store_true", help="Use MockArm + synthetic detections")
     parser.add_argument("--once", action="store_true", help="Sort one item and exit")
     parser.add_argument("--loop", action="store_true", help="Sort until tray is empty")
+    parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Run without asking to press Enter before each pick",
+    )
     args = parser.parse_args()
 
     scene_map = SceneMap.load(HERE)
@@ -161,9 +190,20 @@ def main() -> None:
             dets = payload.get("detections", [])
             fs = payload.get("frame_size")
             frame_size = (int(fs[0]), int(fs[1])) if isinstance(fs, list) and len(fs) == 2 else None
-            res = sort_one(arm, scene_map, dets, frame_size, dry_run=args.dry_run)
+            res = sort_one(
+                arm,
+                scene_map,
+                dets,
+                frame_size,
+                dry_run=args.dry_run,
+                confirm=not args.yes,
+            )
             print(json.dumps(res.to_dict(), indent=2), flush=True)
-            if not args.loop or res.code in ("tray_empty", "unreachable", "unknown_bin") or args.once:
+            if (
+                not args.loop
+                or res.code in ("tray_empty", "unreachable", "unknown_bin", "cancelled")
+                or args.once
+            ):
                 break
             time.sleep(1.5)
         if not args.dry_run:
