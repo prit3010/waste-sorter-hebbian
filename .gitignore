@@ -11,3 +11,4 @@ node_modules/
 .env.*
 spots.json
 homography.json
+roi.json

@@ -282,9 +282,42 @@ def draw_overlay(
     fps: float,
     H: np.ndarray | None,
     last_error: str | None,
+    roi: list[float] | None = None,
 ) -> np.ndarray:
     out = bgr.copy()
     h, w = out.shape[:2]
+
+    if roi is not None and len(roi) == 4:
+        ry1 = max(0, min(h - 1, int(round(roi[0] / 1000.0 * h))))
+        rx1 = max(0, min(w - 1, int(round(roi[1] / 1000.0 * w))))
+        ry2 = max(0, min(h - 1, int(round(roi[2] / 1000.0 * h))))
+        rx2 = max(0, min(w - 1, int(round(roi[3] / 1000.0 * w))))
+        # Dim area outside the tray ROI slightly so the active tray stands out
+        mask = np.zeros((h, w), dtype=np.uint8)
+        mask[ry1:ry2, rx1:rx2] = 255
+        dimmed = (out.astype(np.float32) * 0.45).astype(np.uint8)
+        out = np.where(mask[:, :, None] == 255, out, dimmed)
+        cv2.rectangle(out, (rx1, ry1), (rx2, ry2), (255, 220, 0), 2)
+        cv2.putText(
+            out,
+            "TRAY ROI",
+            (rx1 + 6, max(20, ry1 - 6)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (0, 0, 0),
+            3,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            out,
+            "TRAY ROI",
+            (rx1 + 6, max(20, ry1 - 6)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (255, 220, 0),
+            1,
+            cv2.LINE_AA,
+        )
 
     for idx, tr in enumerate(tracks):
         color = PALETTE_BGR[idx % len(PALETTE_BGR)]
@@ -324,10 +357,22 @@ async def call_gemini_detect(
     api_key: str,
     model: str,
     classes: list[str],
+    roi: list[float] | None = None,
 ) -> tuple[list[dict[str, Any]], float]:
     h, w = bgr.shape[:2]
-    scale = min(1.0, 1024.0 / max(h, w))
-    resized = cv2.resize(bgr, (int(round(w * scale)), int(round(h * scale)))) if scale < 1.0 else bgr
+    crop = bgr
+    ry1_n, rx1_n, ry2_n, rx2_n = 0.0, 0.0, 1000.0, 1000.0
+    if roi is not None and len(roi) == 4:
+        ry1_n, rx1_n, ry2_n, rx2_n = [float(v) for v in roi]
+        cy1 = max(0, min(h - 2, int(round(ry1_n / 1000.0 * h))))
+        cx1 = max(0, min(w - 2, int(round(rx1_n / 1000.0 * w))))
+        cy2 = max(cy1 + 2, min(h, int(round(ry2_n / 1000.0 * h))))
+        cx2 = max(cx1 + 2, min(w, int(round(rx2_n / 1000.0 * w))))
+        crop = bgr[cy1:cy2, cx1:cx2]
+
+    ch, cw = crop.shape[:2]
+    scale = min(1.0, 1024.0 / max(ch, cw))
+    resized = cv2.resize(crop, (int(round(cw * scale)), int(round(ch * scale)))) if scale < 1.0 else crop
     ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
     if not ok:
         raise RuntimeError("Failed to encode JPEG frame")
@@ -379,14 +424,24 @@ async def call_gemini_detect(
     if isinstance(raw, dict):
         raw = raw.get("detections") or raw.get("objects") or []
     valid = []
+    roi_h = ry2_n - ry1_n
+    roi_w = rx2_n - rx1_n
     for item in raw if isinstance(raw, list) else []:
         box = item.get("box_2d")
         if isinstance(box, list) and len(box) == 4:
+            by1, bx1, by2, bx2 = [float(v) for v in box]
+            # Map box coordinates from cropped ROI back to full-frame 0..1000 coordinates
+            mapped = [
+                ry1_n + (by1 / 1000.0) * roi_h,
+                rx1_n + (bx1 / 1000.0) * roi_w,
+                ry1_n + (by2 / 1000.0) * roi_h,
+                rx1_n + (bx2 / 1000.0) * roi_w,
+            ]
             valid.append(
                 {
                     "label": str(item.get("label", "unknown")),
                     "confidence": float(item.get("confidence", 0.9)),
-                    "box_2d": [float(v) for v in box],
+                    "box_2d": mapped,
                 }
             )
     return valid, elapsed_ms
@@ -418,6 +473,8 @@ class RealtimeTrackerService:
         self.detect_interval: float = args.detect_interval
         self.model: str = args.model
         self.H = load_homography(args.homography)
+        self.roi_file: Path = HERE / "roi.json"
+        self.roi: list[float] | None = self._load_roi()
 
         self.tracker = FastBoxTracker()
         self.latest_bgr: np.ndarray | None = None
@@ -444,6 +501,26 @@ class RealtimeTrackerService:
         self._sub_room: rtc.Room | None = None
         self._restart_requested = asyncio.Event()
         self._stop = asyncio.Event()
+
+    def _load_roi(self) -> list[float] | None:
+        if not self.roi_file.exists():
+            return None
+        try:
+            data = json.loads(self.roi_file.read_text())
+            roi = data.get("roi")
+            if isinstance(roi, list) and len(roi) == 4:
+                return [float(v) for v in roi]
+        except Exception:
+            pass
+        return None
+
+    def _save_roi(self, roi: list[float] | None) -> None:
+        self.roi = roi
+        if roi is None:
+            if self.roi_file.exists():
+                self.roi_file.unlink()
+        else:
+            self.roi_file.write_text(json.dumps({"roi": roi}, indent=2) + "\n")
 
     async def broadcast_ws(self, payload: dict[str, Any]) -> None:
         if not self.ws_clients:
@@ -519,7 +596,7 @@ class RealtimeTrackerService:
 
                 frame_copy = self.latest_bgr.copy()
                 detections, ms = await call_gemini_detect(
-                    http, frame_copy, self.api_key, self.model, self.classes
+                    http, frame_copy, self.api_key, self.model, self.classes, self.roi
                 )
                 self.tracker.update_from_detections(frame_copy, detections)
                 self.last_detect_ms = ms
@@ -597,7 +674,9 @@ class RealtimeTrackerService:
 
                 if not self.args.no_publish:
                     try:
-                        annotated_bgr = draw_overlay(bgr, self.tracker.tracks, self.fps, self.H, self.last_error)
+                        annotated_bgr = draw_overlay(
+                            bgr, self.tracker.tracks, self.fps, self.H, self.last_error, self.roi
+                        )
                         # Keep published video <= 720px long edge with even dimensions for clean software WebRTC encoding
                         pub_scale = min(1.0, 720.0 / max(w, h))
                         pw = max(2, int(round(w * pub_scale)) & ~1)
@@ -709,6 +788,7 @@ class RealtimeTrackerService:
                     "fps": round(self.fps, 1),
                     "track_count": len(self.tracker.tracks),
                     "has_api_key": bool(self.api_key),
+                    "roi": self.roi,
                     "last_detect_ms": self.last_detect_ms,
                     "last_error": self.last_error,
                 }
@@ -729,8 +809,24 @@ class RealtimeTrackerService:
                 self.classes = [str(c).strip() for c in body["classes"] if str(c).strip()]
             if isinstance(body.get("detect_interval"), (int, float)):
                 self.detect_interval = max(0.5, float(body["detect_interval"]))
+            if "roi" in body:
+                raw_roi = body["roi"]
+                if raw_roi is None:
+                    self._save_roi(None)
+                    self.tracker.tracks = []
+                elif isinstance(raw_roi, list) and len(raw_roi) == 4:
+                    y1, x1, y2, x2 = [max(0.0, min(1000.0, float(v))) for v in raw_roi]
+                    if y2 > y1 + 10 and x2 > x1 + 10:
+                        self._save_roi([round(y1, 1), round(x1, 1), round(y2, 1), round(x2, 1)])
+                        self.tracker.tracks = []
             return web.json_response(
-                {"ok": True, "has_api_key": bool(self.api_key), "classes": self.classes, "detect_interval": self.detect_interval},
+                {
+                    "ok": True,
+                    "has_api_key": bool(self.api_key),
+                    "classes": self.classes,
+                    "detect_interval": self.detect_interval,
+                    "roi": self.roi,
+                },
                 headers={"Access-Control-Allow-Origin": "*"},
             )
 
