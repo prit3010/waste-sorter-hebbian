@@ -338,7 +338,7 @@ index fc1555a..b0ff898 100644
  .robot-scene {
    overflow: hidden;
 diff --git a/examples/typescript/viewer/src/features/cameras/live-cameras.tsx b/examples/typescript/viewer/src/features/cameras/live-cameras.tsx
-index 2b852eb..2920642 100644
+index 2b852eb..cdce69f 100644
 --- a/examples/typescript/viewer/src/features/cameras/live-cameras.tsx
 +++ b/examples/typescript/viewer/src/features/cameras/live-cameras.tsx
 @@ -11,11 +11,16 @@ import {
@@ -528,7 +528,7 @@ index 2b852eb..2920642 100644
  export const CameraView = memo(function CameraView({
    feed,
    showLabel,
-@@ -405,11 +572,58 @@ export const CameraView = memo(function CameraView({
+@@ -405,11 +572,59 @@ export const CameraView = memo(function CameraView({
    showLabel: boolean;
  }) {
    const video = useRef<HTMLVideoElement>(null);
@@ -552,7 +552,8 @@ index 2b852eb..2920642 100644
 +  const [draftRoi, setDraftRoi] = useState<RoiBox | null>(null);
 +  const dragStart = useRef<{ x: number; y: number } | null>(null);
 +  const inFlight = useRef(false);
-+  const roi = zones.tray ?? null;
++  const isOverheadCamera = feed.name.includes("overhead");
++  const roi = isOverheadCamera ? (zones.tray ?? null) : null;
 +
 +  const syncZonesToTracker = useCallback((nextZones: ZonesMap) => {
 +    saveZonesToStorage(nextZones);
@@ -587,7 +588,7 @@ index 2b852eb..2920642 100644
    useEffect(() => {
      const element = video.current;
      if (!element || !track) return;
-@@ -418,6 +632,97 @@ export const CameraView = memo(function CameraView({
+@@ -418,6 +633,97 @@ export const CameraView = memo(function CameraView({
        track.detach(element);
      };
    }, [track]);
@@ -685,7 +686,7 @@ index 2b852eb..2920642 100644
    const label = `${cameraTitle(feed.name)} camera feed`;
    return (
      <article className="camera-view" ref={container}>
-@@ -426,13 +731,28 @@ export const CameraView = memo(function CameraView({
+@@ -426,13 +732,28 @@ export const CameraView = memo(function CameraView({
            <h3>{cameraTitle(feed.name)}</h3>
          </header>
        )}
@@ -717,7 +718,7 @@ index 2b852eb..2920642 100644
              )}
              <Badge
                variant="destructive"
-@@ -444,15 +764,282 @@ export const CameraView = memo(function CameraView({
+@@ -444,15 +765,288 @@ export const CameraView = memo(function CameraView({
              </Badge>
            </>
          )}
@@ -732,9 +733,8 @@ index 2b852eb..2920642 100644
 -        </Button>
 +        {mediaRect &&
 +          (detections.length > 0 ||
-+            Object.keys(zones).length > 0 ||
-+            draftRoi ||
-+            drawingRoi) && (
++            (isOverheadCamera &&
++              (Object.keys(zones).length > 0 || draftRoi || drawingRoi))) && (
 +          <svg
 +            className={
 +              drawingRoi
@@ -805,7 +805,8 @@ index 2b852eb..2920642 100644
 +              setDrawingRoi(false);
 +            }}
 +          >
-+            {ZONE_KEYS.map((zkey) => {
++            {isOverheadCamera &&
++              ZONE_KEYS.map((zkey) => {
 +              const box =
 +                drawingRoi && zkey === activeZone && draftRoi
 +                  ? draftRoi
@@ -932,41 +933,45 @@ index 2b852eb..2920642 100644
 +          >
 +            {detecting ? "Detecting…" : "Detect"}
 +          </Button>
-+          <select
-+            className="camera-zone-select"
-+            aria-label="Zone to draw"
-+            value={activeZone}
-+            onChange={(event) => setActiveZone(event.target.value as ZoneKey)}
-+          >
-+            {ZONE_KEYS.map((zkey) => (
-+              <option key={zkey} value={zkey}>
-+                {ZONE_META[zkey].label}
-+                {zones[zkey] ? " ✓" : ""}
-+              </option>
-+            ))}
-+          </select>
-+          <Button
-+            variant={drawingRoi ? "default" : "outline"}
-+            onClick={() => {
-+              updateMediaRect();
-+              setDraftRoi(null);
-+              setDrawingRoi((prev) => !prev);
-+            }}
-+          >
-+            {drawingRoi
-+              ? `Drag ${ZONE_META[activeZone].label}…`
-+              : `Draw ${ZONE_META[activeZone].label}`}
-+          </Button>
-+          {Object.keys(zones).length > 0 && (
-+            <Button
-+              variant="outline"
-+              onClick={() => {
-+                syncZonesToTracker({});
-+                setDetectMeta("All zones cleared");
-+              }}
-+            >
-+              Clear Zones
-+            </Button>
++          {isOverheadCamera && (
++            <>
++              <select
++                className="camera-zone-select"
++                aria-label="Zone to draw"
++                value={activeZone}
++                onChange={(event) => setActiveZone(event.target.value as ZoneKey)}
++              >
++                {ZONE_KEYS.map((zkey) => (
++                  <option key={zkey} value={zkey}>
++                    {ZONE_META[zkey].label}
++                    {zones[zkey] ? " ✓" : ""}
++                  </option>
++                ))}
++              </select>
++              <Button
++                variant={drawingRoi ? "default" : "outline"}
++                onClick={() => {
++                  updateMediaRect();
++                  setDraftRoi(null);
++                  setDrawingRoi((prev) => !prev);
++                }}
++              >
++                {drawingRoi
++                  ? `Drag ${ZONE_META[activeZone].label}…`
++                  : `Draw ${ZONE_META[activeZone].label}`}
++              </Button>
++              {Object.keys(zones).length > 0 && (
++                <Button
++                  variant="outline"
++                  onClick={() => {
++                    syncZonesToTracker({});
++                    setDetectMeta("All zones cleared");
++                  }}
++                >
++                  Clear Zones
++                </Button>
++              )}
++            </>
 +          )}
 +          <Button
 +            variant={autoDetect ? "default" : "outline"}
@@ -974,17 +979,19 @@ index 2b852eb..2920642 100644
 +          >
 +            {autoDetect ? "Auto: On" : "Auto"}
 +          </Button>
-+          <Button
-+            variant="outline"
-+            title="Restart real-time overhead_detected stream"
-+            onClick={() => {
-+              void fetch("/api/tracker/restart", { method: "POST" })
-+                .then(() => setDetectMeta("Restarting tracker…"))
-+                .catch(() => setDetectError("Tracker (:8795) not running"));
-+            }}
-+          >
-+            Reset
-+          </Button>
++          {isOverheadCamera && (
++            <Button
++              variant="outline"
++              title="Restart real-time overhead_detected stream"
++              onClick={() => {
++                void fetch("/api/tracker/restart", { method: "POST" })
++                  .then(() => setDetectMeta("Restarting tracker…"))
++                  .catch(() => setDetectError("Tracker (:8795) not running"));
++              }}
++            >
++              Reset
++            </Button>
++          )}
 +          {detections.length > 0 && (
 +            <Button
 +              variant="outline"
