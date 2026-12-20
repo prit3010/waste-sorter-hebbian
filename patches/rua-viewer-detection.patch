@@ -1,5 +1,5 @@
 diff --git a/examples/typescript/viewer/server/src/server.ts b/examples/typescript/viewer/server/src/server.ts
-index 7b3604a..87243ad 100644
+index 7b3604a..a8dfb44 100644
 --- a/examples/typescript/viewer/server/src/server.ts
 +++ b/examples/typescript/viewer/server/src/server.ts
 @@ -4,7 +4,7 @@ import { bodyLimit } from "hono/body-limit";
@@ -43,7 +43,7 @@ index 7b3604a..87243ad 100644
  export interface AppOptions {
    manager: RunManager;
    allowedOrigins: string[];
-@@ -51,6 +76,127 @@ export function createApp({
+@@ -51,6 +76,139 @@ export function createApp({
    });
  
    app.get("/api/health", (context) => context.json({ ok: true }));
@@ -94,41 +94,53 @@ index 7b3604a..87243ad 100644
 +        "Return ONLY valid JSON.";
 +
 +      const started = performance.now();
-+      const response = await fetch(
-+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-+        {
-+          method: "POST",
-+          headers: { "Content-Type": "application/json" },
-+          body: JSON.stringify({
-+            contents: [
-+              {
-+                parts: [
-+                  {
-+                    inline_data: {
-+                      mime_type: "image/jpeg",
-+                      data: base64Data,
-+                    },
-+                  },
-+                  { text: prompt },
-+                ],
-+              },
-+            ],
-+            generationConfig: {
-+              temperature: 0.1,
-+              responseMimeType: "application/json",
-+            },
-+          }),
-+        },
-+      );
-+      const inferenceMs = Math.round(performance.now() - started);
-+      if (!response.ok) {
-+        const errorText = await response.text();
-+        return context.json(
++      const modelsToTry =
++        model === "gemini-3.5-flash-lite"
++          ? [model, "gemini-3.5-flash"]
++          : [model];
++      let response: Response | null = null;
++      let usedModel = model;
++      let lastErrorText = "";
++      for (const candidate of modelsToTry) {
++        usedModel = candidate;
++        const attempt = await fetch(
++          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidate)}:generateContent?key=${encodeURIComponent(apiKey)}`,
 +          {
-+            detail: `Gemini API error (${response.status}): ${errorText.slice(0, 300)}`,
++            method: "POST",
++            headers: { "Content-Type": "application/json" },
++            body: JSON.stringify({
++              contents: [
++                {
++                  parts: [
++                    {
++                      inline_data: {
++                        mime_type: "image/jpeg",
++                        data: base64Data,
++                      },
++                    },
++                    { text: prompt },
++                  ],
++                },
++              ],
++              generationConfig: {
++                temperature: 0.1,
++                responseMimeType: "application/json",
++              },
++            }),
 +          },
-+          502,
 +        );
++        if (attempt.ok) {
++          response = attempt;
++          break;
++        }
++        lastErrorText = `Gemini API error (${attempt.status}): ${(await attempt.text()).slice(0, 300)}`;
++        if (attempt.status !== 429 && attempt.status !== 503) {
++          return context.json({ detail: lastErrorText }, 502);
++        }
++      }
++      const inferenceMs = Math.round(performance.now() - started);
++      if (!response) {
++        return context.json({ detail: lastErrorText }, 502);
 +      }
 +      const payload = (await response.json()) as {
 +        candidates?: Array<{
@@ -162,7 +174,7 @@ index 7b3604a..87243ad 100644
 +          box_2d: result.data.box_2d,
 +        }));
 +      return context.json({
-+        model,
++        model: usedModel,
 +        inference_ms: inferenceMs,
 +        detections,
 +      });
@@ -171,7 +183,7 @@ index 7b3604a..87243ad 100644
    app.get("/api/model-providers", (context) =>
      context.json(
        PROVIDERS.map((provider) => ({
-@@ -74,10 +220,37 @@ export function createApp({
+@@ -74,10 +232,37 @@ export function createApp({
      async (context) => {
        const body = await readJson(context.req.json(), runRequestSchema);
        if (!body.success) return context.json({ detail: body.detail }, 400);

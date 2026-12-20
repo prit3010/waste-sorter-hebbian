@@ -307,10 +307,14 @@ def draw_overlay(
         cv2.putText(out, tag, (x1 + 2, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
 
     hud = f"RT Tracker | {len(tracks)} items | {fps:.1f} FPS"
-    if last_error:
+    hud_color = (0, 255, 180)
+    if last_error and len(tracks) == 0:
         hud = f"RT Tracker | {last_error[:60]}"
+        hud_color = (80, 120, 255)
+    elif last_error:
+        hud = f"RT Tracker | {len(tracks)} items | {fps:.1f} FPS (tracking)"
     cv2.rectangle(out, (8, 8), (min(w - 8, 12 + len(hud) * 10), 36), (0, 0, 0), -1)
-    cv2.putText(out, hud, (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 180) if not last_error else (80, 120, 255), 1, cv2.LINE_AA)
+    cv2.putText(out, hud, (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.55, hud_color, 1, cv2.LINE_AA)
     return out
 
 
@@ -351,13 +355,25 @@ async def call_gemini_detect(
             "responseMimeType": "application/json",
         },
     }
+    models_to_try = [model]
+    if model == "gemini-3.5-flash-lite":
+        models_to_try.append("gemini-3.5-flash")
     t0 = time.perf_counter()
-    async with session.post(url, json=body, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        text = await resp.text()
-        if resp.status != 200:
-            raise RuntimeError(f"Gemini {resp.status}: {text[:200]}")
-        payload = json.loads(text)
+    payload = None
+    last_err = ""
+    for candidate in models_to_try:
+        candidate_url = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate}:generateContent?key={api_key}"
+        async with session.post(candidate_url, json=body, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            text = await resp.text()
+            if resp.status == 200:
+                payload = json.loads(text)
+                break
+            last_err = f"Gemini {resp.status}: {text[:200]}"
+            if resp.status not in (429, 503):
+                raise RuntimeError(last_err)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if payload is None:
+        raise RuntimeError(last_err)
     raw_text = payload["candidates"][0]["content"]["parts"][0]["text"]
     raw = json.loads(raw_text)
     if isinstance(raw, dict):
@@ -503,7 +519,7 @@ class RealtimeTrackerService:
                 msg = str(err)
                 self.last_error = msg
                 print(f"[gemini] error: {msg}", flush=True)
-                if "429" in msg:
+                if "429" in msg or "503" in msg:
                     await asyncio.sleep(15.0)
                     continue
 
