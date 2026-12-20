@@ -276,6 +276,14 @@ def serialize_tracks(
     }
 
 
+ZONE_STYLES: dict[str, tuple[str, tuple[int, int, int]]] = {
+    "tray": ("TRAY ROI", (0, 220, 255)),       # Yellow (BGR)
+    "trash": ("TRASH BIN", (60, 76, 231)),     # Red (BGR)
+    "cutlery": ("CUTLERY BIN", (255, 220, 0)), # Cyan (BGR)
+    "dishes": ("DISHES ZONE", (113, 204, 46)), # Green (BGR)
+}
+
+
 def draw_overlay(
     bgr: np.ndarray,
     tracks: list[Track],
@@ -283,41 +291,45 @@ def draw_overlay(
     H: np.ndarray | None,
     last_error: str | None,
     roi: list[float] | None = None,
+    zones: dict[str, list[float]] | None = None,
 ) -> np.ndarray:
     out = bgr.copy()
     h, w = out.shape[:2]
 
-    if roi is not None and len(roi) == 4:
-        ry1 = max(0, min(h - 1, int(round(roi[0] / 1000.0 * h))))
-        rx1 = max(0, min(w - 1, int(round(roi[1] / 1000.0 * w))))
-        ry2 = max(0, min(h - 1, int(round(roi[2] / 1000.0 * h))))
-        rx2 = max(0, min(w - 1, int(round(roi[3] / 1000.0 * w))))
-        # Dim area outside the tray ROI slightly so the active tray stands out
+    all_zones: dict[str, list[float]] = dict(zones or {})
+    if roi is not None and len(roi) == 4 and "tray" not in all_zones:
+        all_zones["tray"] = roi
+
+    tray_box = all_zones.get("tray")
+    if tray_box is not None and len(tray_box) == 4:
+        ry1 = max(0, min(h - 1, int(round(tray_box[0] / 1000.0 * h))))
+        rx1 = max(0, min(w - 1, int(round(tray_box[1] / 1000.0 * w))))
+        ry2 = max(0, min(h - 1, int(round(tray_box[2] / 1000.0 * h))))
+        rx2 = max(0, min(w - 1, int(round(tray_box[3] / 1000.0 * w))))
+        # Dim area outside all drawn zones slightly so active zones stand out
         mask = np.zeros((h, w), dtype=np.uint8)
-        mask[ry1:ry2, rx1:rx2] = 255
-        dimmed = (out.astype(np.float32) * 0.45).astype(np.uint8)
+        for zb in all_zones.values():
+            if len(zb) == 4:
+                zy1 = max(0, min(h - 1, int(round(zb[0] / 1000.0 * h))))
+                zx1 = max(0, min(w - 1, int(round(zb[1] / 1000.0 * w))))
+                zy2 = max(0, min(h - 1, int(round(zb[2] / 1000.0 * h))))
+                zx2 = max(0, min(w - 1, int(round(zb[3] / 1000.0 * w))))
+                mask[zy1:zy2, zx1:zx2] = 255
+        dimmed = (out.astype(np.float32) * 0.50).astype(np.uint8)
         out = np.where(mask[:, :, None] == 255, out, dimmed)
-        cv2.rectangle(out, (rx1, ry1), (rx2, ry2), (255, 220, 0), 2)
-        cv2.putText(
-            out,
-            "TRAY ROI",
-            (rx1 + 6, max(20, ry1 - 6)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (0, 0, 0),
-            3,
-            cv2.LINE_AA,
-        )
-        cv2.putText(
-            out,
-            "TRAY ROI",
-            (rx1 + 6, max(20, ry1 - 6)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (255, 220, 0),
-            1,
-            cv2.LINE_AA,
-        )
+
+    for zname, zb in all_zones.items():
+        if len(zb) != 4:
+            continue
+        title, color = ZONE_STYLES.get(zname, (zname.upper(), (255, 220, 0)))
+        zy1 = max(0, min(h - 1, int(round(zb[0] / 1000.0 * h))))
+        zx1 = max(0, min(w - 1, int(round(zb[1] / 1000.0 * w))))
+        zy2 = max(0, min(h - 1, int(round(zb[2] / 1000.0 * h))))
+        zx2 = max(0, min(w - 1, int(round(zb[3] / 1000.0 * w))))
+        cv2.rectangle(out, (zx1, zy1), (zx2, zy2), color, 2)
+        ty = zy1 - 6 if zy1 > 20 else zy1 + 16
+        cv2.putText(out, title, (zx1 + 6, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(out, title, (zx1 + 6, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
 
     for idx, tr in enumerate(tracks):
         color = PALETTE_BGR[idx % len(PALETTE_BGR)]
@@ -479,7 +491,8 @@ class RealtimeTrackerService:
         self.model: str = args.model
         self.H = load_homography(args.homography)
         self.roi_file: Path = HERE / "roi.json"
-        self.roi: list[float] | None = self._load_roi()
+        self.zones: dict[str, list[float]] = self._load_zones()
+        self.roi: list[float] | None = self.zones.get("tray")
 
         self.tracker = FastBoxTracker()
         self.latest_bgr: np.ndarray | None = None
@@ -521,25 +534,34 @@ class RealtimeTrackerService:
             self.key_file.write_text(self.api_key + "\n")
             os.chmod(self.key_file, 0o600)
 
-    def _load_roi(self) -> list[float] | None:
+    def _load_zones(self) -> dict[str, list[float]]:
         if not self.roi_file.exists():
-            return None
+            return {}
         try:
             data = json.loads(self.roi_file.read_text())
-            roi = data.get("roi")
-            if isinstance(roi, list) and len(roi) == 4:
-                return [float(v) for v in roi]
+            zones: dict[str, list[float]] = {}
+            raw_zones = data.get("zones")
+            if isinstance(raw_zones, dict):
+                for k, v in raw_zones.items():
+                    if isinstance(v, list) and len(v) == 4:
+                        zones[str(k)] = [float(x) for x in v]
+            raw_roi = data.get("roi")
+            if "tray" not in zones and isinstance(raw_roi, list) and len(raw_roi) == 4:
+                zones["tray"] = [float(x) for x in raw_roi]
+            return zones
         except Exception:
-            pass
-        return None
+            return {}
 
-    def _save_roi(self, roi: list[float] | None) -> None:
-        self.roi = roi
-        if roi is None:
+    def _save_zones(self, zones: dict[str, list[float]]) -> None:
+        self.zones = zones
+        self.roi = zones.get("tray")
+        if not zones:
             if self.roi_file.exists():
                 self.roi_file.unlink()
         else:
-            self.roi_file.write_text(json.dumps({"roi": roi}, indent=2) + "\n")
+            self.roi_file.write_text(
+                json.dumps({"roi": self.roi, "zones": zones}, indent=2) + "\n"
+            )
 
     async def broadcast_ws(self, payload: dict[str, Any]) -> None:
         if not self.ws_clients:
@@ -689,12 +711,29 @@ class RealtimeTrackerService:
                     self.last_detect_ms,
                     self.last_error,
                 )
+                self.latest_payload["zones"] = {
+                    zname: {
+                        "box_2d": zb,
+                        **(
+                            {
+                                "center_world_xy_mm": project_xy(
+                                    self.H,
+                                    ((zb[1] + zb[3]) / 2000.0) * w,
+                                    ((zb[0] + zb[2]) / 2000.0) * h,
+                                )
+                            }
+                            if self.H is not None
+                            else {}
+                        ),
+                    }
+                    for zname, zb in self.zones.items()
+                }
                 await self.broadcast_ws(self.latest_payload)
 
                 if not self.args.no_publish:
                     try:
                         annotated_bgr = draw_overlay(
-                            bgr, self.tracker.tracks, self.fps, self.H, self.last_error, self.roi
+                            bgr, self.tracker.tracks, self.fps, self.H, self.last_error, self.roi, self.zones
                         )
                         # Keep published video <= 720px long edge with even dimensions for clean software WebRTC encoding
                         pub_scale = min(1.0, 720.0 / max(w, h))
@@ -808,6 +847,7 @@ class RealtimeTrackerService:
                     "track_count": len(self.tracker.tracks),
                     "has_api_key": bool(self.api_key),
                     "roi": self.roi,
+                    "zones": self.zones,
                     "last_detect_ms": self.last_detect_ms,
                     "last_error": self.last_error,
                 }
@@ -828,16 +868,28 @@ class RealtimeTrackerService:
                 self.classes = [str(c).strip() for c in body["classes"] if str(c).strip()]
             if isinstance(body.get("detect_interval"), (int, float)):
                 self.detect_interval = max(0.5, float(body["detect_interval"]))
-            if "roi" in body:
+            if "zones" in body and isinstance(body["zones"], dict):
+                next_zones: dict[str, list[float]] = {}
+                for zname, raw_box in body["zones"].items():
+                    if isinstance(raw_box, list) and len(raw_box) == 4:
+                        y1, x1, y2, x2 = [max(0.0, min(1000.0, float(v))) for v in raw_box]
+                        if y2 > y1 + 10 and x2 > x1 + 10:
+                            next_zones[str(zname)] = [round(y1, 1), round(x1, 1), round(y2, 1), round(x2, 1)]
+                if next_zones.get("tray") != self.zones.get("tray"):
+                    self.tracker.tracks = []
+                self._save_zones(next_zones)
+            elif "roi" in body:
                 raw_roi = body["roi"]
+                next_zones = dict(self.zones)
                 if raw_roi is None:
-                    self._save_roi(None)
+                    next_zones.pop("tray", None)
                     self.tracker.tracks = []
                 elif isinstance(raw_roi, list) and len(raw_roi) == 4:
                     y1, x1, y2, x2 = [max(0.0, min(1000.0, float(v))) for v in raw_roi]
                     if y2 > y1 + 10 and x2 > x1 + 10:
-                        self._save_roi([round(y1, 1), round(x1, 1), round(y2, 1), round(x2, 1)])
+                        next_zones["tray"] = [round(y1, 1), round(x1, 1), round(y2, 1), round(x2, 1)]
                         self.tracker.tracks = []
+                self._save_zones(next_zones)
             return web.json_response(
                 {
                     "ok": True,
@@ -845,6 +897,7 @@ class RealtimeTrackerService:
                     "classes": self.classes,
                     "detect_interval": self.detect_interval,
                     "roi": self.roi,
+                    "zones": self.zones,
                 },
                 headers={"Access-Control-Allow-Origin": "*"},
             )
