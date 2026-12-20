@@ -12,3 +12,4 @@ node_modules/
 spots.json
 homography.json
 roi.json
+.gemini_key

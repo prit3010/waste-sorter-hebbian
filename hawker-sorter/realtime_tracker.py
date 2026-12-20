@@ -428,6 +428,9 @@ async def call_gemini_detect(
     roi_w = rx2_n - rx1_n
     for item in raw if isinstance(raw, list) else []:
         box = item.get("box_2d")
+        raw_label = str(item.get("label", "")).strip()
+        if not raw_label or not any(ch.isalpha() for ch in raw_label):
+            continue
         if isinstance(box, list) and len(box) == 4:
             by1, bx1, by2, bx2 = [float(v) for v in box]
             # Map box coordinates from cropped ROI back to full-frame 0..1000 coordinates
@@ -439,7 +442,7 @@ async def call_gemini_detect(
             ]
             valid.append(
                 {
-                    "label": str(item.get("label", "unknown")),
+                    "label": raw_label,
                     "confidence": float(item.get("confidence", 0.9)),
                     "box_2d": mapped,
                 }
@@ -464,10 +467,12 @@ def get_rua_camera_invite(camera_name: str) -> tuple[str, str]:
 class RealtimeTrackerService:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
+        self.key_file: Path = HERE / ".gemini_key"
         self.api_key: str = (
             args.api_key
             or os.environ.get("GEMINI_API_KEY", "")
             or os.environ.get("GOOGLE_API_KEY", "")
+            or self._load_api_key()
         ).strip()
         self.classes: list[str] = [c.strip() for c in args.classes.split(",") if c.strip()]
         self.detect_interval: float = args.detect_interval
@@ -501,6 +506,20 @@ class RealtimeTrackerService:
         self._sub_room: rtc.Room | None = None
         self._restart_requested = asyncio.Event()
         self._stop = asyncio.Event()
+
+    def _load_api_key(self) -> str:
+        if not self.key_file.exists():
+            return ""
+        try:
+            return self.key_file.read_text().strip()
+        except Exception:
+            return ""
+
+    def _save_api_key(self, key: str) -> None:
+        self.api_key = key.strip()
+        if self.api_key:
+            self.key_file.write_text(self.api_key + "\n")
+            os.chmod(self.key_file, 0o600)
 
     def _load_roi(self) -> list[float] | None:
         if not self.roi_file.exists():
@@ -803,7 +822,7 @@ class RealtimeTrackerService:
         async def handle_config(request: web.Request) -> web.Response:
             body = await request.json()
             if isinstance(body.get("api_key"), str) and body["api_key"].strip():
-                self.api_key = body["api_key"].strip()
+                self._save_api_key(body["api_key"].strip())
                 self.last_error = None
             if isinstance(body.get("classes"), list) and body["classes"]:
                 self.classes = [str(c).strip() for c in body["classes"] if str(c).strip()]

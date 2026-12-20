@@ -312,7 +312,7 @@ index fc1555a..84d0ed2 100644
    font-size: 12px;
    background: var(--media-control);
 diff --git a/examples/typescript/viewer/src/features/cameras/live-cameras.tsx b/examples/typescript/viewer/src/features/cameras/live-cameras.tsx
-index 2b852eb..e18ec93 100644
+index 2b852eb..641903d 100644
 --- a/examples/typescript/viewer/src/features/cameras/live-cameras.tsx
 +++ b/examples/typescript/viewer/src/features/cameras/live-cameras.tsx
 @@ -11,11 +11,16 @@ import {
@@ -515,7 +515,7 @@ index 2b852eb..e18ec93 100644
    useEffect(() => {
      const element = video.current;
      if (!element || !track) return;
-@@ -418,6 +586,94 @@ export const CameraView = memo(function CameraView({
+@@ -418,6 +586,97 @@ export const CameraView = memo(function CameraView({
        track.detach(element);
      };
    }, [track]);
@@ -590,8 +590,11 @@ index 2b852eb..e18ec93 100644
 +        `${next.length} ${next.length === 1 ? "item" : "items"} · ${body.inference_ms ?? 0}ms${activeRoi ? " (ROI)" : ""}`,
 +      );
 +    } catch (error: unknown) {
-+      setDetectError(errorMessage(error, "Detection failed."));
-+      setAutoDetect(false);
++      const msg = errorMessage(error, "Detection failed.");
++      setDetectError(msg);
++      if (msg.includes("not configured")) {
++        setAutoDetect(false);
++      }
 +    } finally {
 +      inFlight.current = false;
 +      setDetecting(false);
@@ -610,7 +613,7 @@ index 2b852eb..e18ec93 100644
    const label = `${cameraTitle(feed.name)} camera feed`;
    return (
      <article className="camera-view" ref={container}>
-@@ -426,13 +682,28 @@ export const CameraView = memo(function CameraView({
+@@ -426,13 +685,28 @@ export const CameraView = memo(function CameraView({
            <h3>{cameraTitle(feed.name)}</h3>
          </header>
        )}
@@ -642,7 +645,7 @@ index 2b852eb..e18ec93 100644
              )}
              <Badge
                variant="destructive"
-@@ -444,15 +715,258 @@ export const CameraView = memo(function CameraView({
+@@ -444,15 +718,258 @@ export const CameraView = memo(function CameraView({
              </Badge>
            </>
          )}
