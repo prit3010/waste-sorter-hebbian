@@ -924,12 +924,13 @@ class RealtimeTrackerService:
             return ws
 
         async def handle_restart(_: web.Request) -> web.Response:
-            print("[api] Manual restart requested; reconnecting subscriber & publisher...", flush=True)
+            print("[api] Manual restart requested; reloading homography & reconnecting...", flush=True)
+            self.H = load_homography(self.args.homography)
             self.tracker.tracks = []
             self.last_error = None
             self._restart_requested.set()
             return web.json_response(
-                {"ok": True, "restarting": True, "has_api_key": bool(self.api_key)},
+                {"ok": True, "restarting": True, "has_api_key": bool(self.api_key), "has_homography": self.H is not None},
                 headers={"Access-Control-Allow-Origin": "*"},
             )
 

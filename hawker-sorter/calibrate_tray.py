@@ -30,6 +30,7 @@ HERE = Path(__file__).resolve().parent
 ROI_FILE = HERE / "roi.json"
 HOMOGRAPHY_FILE = HERE / "homography.json"
 BINS_FILE = HERE / "bins.json"
+HOME_FILE = HERE / "home.json"
 SNAPSHOT_FILE = HERE / "snapshots" / "calib_overhead.jpg"
 
 HOVER_Z_MM = 75.0
@@ -227,6 +228,31 @@ def cmd_record_bins(_: argparse.Namespace) -> None:
     print(f"\nSaved {BINS_FILE}. Next: uv run python calibrate_tray.py check")
 
 
+def cmd_record_home(_: argparse.Namespace) -> None:
+    print(
+        "Keep the arm DISABLED (torque OFF). Guide the arm to your desired HOME / PARK\n"
+        "position (ideally out of the overhead camera's tray view), then press Enter.\n"
+    )
+    input("[home] Move arm to HOME position, then press Enter: ")
+    state = rua("state")
+    arm = state["arms"][0]
+    if arm.get("mode") != "disabled":
+        print(f"  warning: arm mode is {arm.get('mode')!r} (expected 'disabled' for hand-guiding)")
+    joints = [round(float(v), 2) for v in arm.get("measured_joints_degrees", [])]
+    if not joints:
+        sys.exit("Arm reports no measured_joints_degrees.")
+    pos = [round(float(v), 1) for v in arm["tool"]["position_mm"]] if arm.get("tool") else None
+    opening = round(float(arm.get("gripper_opening", 0.0)), 3)
+    payload = {
+        "arm": str(arm["arm"]),
+        "joints_degrees": joints,
+        "position_mm": pos,
+        "gripper_opening": opening,
+    }
+    HOME_FILE.write_text(json.dumps(payload, indent=2) + "\n")
+    print(f"\nSaved {HOME_FILE}:\n  joints_degrees={joints}\n  position_mm={pos}")
+
+
 def top_down(pos: list[float]) -> dict[str, Any]:
     bearing = math.degrees(math.atan2(pos[1], pos[0]))
     return {"approach": "down", "jaw_yaw_degrees": round((90.0 + bearing) % 360.0, 1)}
@@ -288,12 +314,14 @@ def main() -> None:
     p_json = sub.add_parser("from-json", help="Build homography.json from agent 4-corner JSON output")
     p_json.add_argument("json_file", help="Path to JSON file with top_left/top_right/bottom_right/bottom_left")
     sub.add_parser("record-bins", help="Hand-guide arm to bin release points -> bins.json")
+    sub.add_parser("record-home", help="Hand-guide arm to custom home/park pose -> home.json")
     sub.add_parser("check", help="Preview top-down reachability for all calibrated points")
     args = parser.parse_args()
     handlers = {
         "record-tray": cmd_record_tray,
         "from-json": cmd_from_json,
         "record-bins": cmd_record_bins,
+        "record-home": cmd_record_home,
         "check": cmd_check,
     }
     handlers[args.cmd](args)

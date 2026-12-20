@@ -105,7 +105,25 @@ class ArmClient:
         req = json.dumps({"steps": steps})
         return self._run("job", "run", "-", "--purpose", purpose, stdin=req)
 
-    def rehome(self) -> dict[str, Any]:
+    def rehome(self, home_file: Path | None = None) -> dict[str, Any]:
+        path = home_file or (Path(__file__).resolve().parent.parent / "home.json")
+        if path.exists():
+            data = json.loads(path.read_text())
+            joints = data.get("joints_degrees")
+            if isinstance(joints, list) and len(joints) >= 5:
+                return self.run_job(
+                    [
+                        {
+                            "arms": {
+                                self.arm_name: {
+                                    "goal": {"joints_degrees": joints},
+                                    "gripper_opening": float(data.get("gripper_opening", 0.0)),
+                                }
+                            }
+                        }
+                    ],
+                    purpose="Move to custom home position",
+                )
         return self.run_job(
             [{"arms": {self.arm_name: {"kind": "rehome"}}}],
             purpose="Rehome arm",
