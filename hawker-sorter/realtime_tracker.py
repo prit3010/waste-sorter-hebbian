@@ -469,9 +469,10 @@ async def call_openai_detect(
     model: str,
     classes: list[str],
     roi: list[float] | None = None,
+    candidate_boxes_norm: list[list[float]] | None = None,
 ) -> tuple[list[dict[str, Any]], float]:
     h, w = bgr.shape[:2]
-    crop = bgr
+    crop = bgr.copy()
     ry1_n, rx1_n, ry2_n, rx2_n = 0.0, 0.0, 1000.0, 1000.0
     if roi is not None and len(roi) == 4:
         ry1_n, rx1_n, ry2_n, rx2_n = [float(v) for v in roi]
@@ -479,25 +480,72 @@ async def call_openai_detect(
         cx1 = max(0, min(w - 2, int(round(rx1_n / 1000.0 * w))))
         cy2 = max(cy1 + 2, min(h, int(round(ry2_n / 1000.0 * h))))
         cx2 = max(cx1 + 2, min(w, int(round(rx2_n / 1000.0 * w))))
-        crop = bgr[cy1:cy2, cx1:cx2]
+        crop = bgr[cy1:cy2, cx1:cx2].copy()
 
     ch, cw = crop.shape[:2]
+    roi_h = max(1.0, ry2_n - ry1_n)
+    roi_w = max(1.0, rx2_n - rx1_n)
+
+    # Set-of-Mark: draw tight local-YOLO candidate boxes (#1..#N) so gpt-5.4 labels pixel-exact boxes
+    som_boxes_norm: dict[int, list[float]] = {}
+    vis = crop.copy()
+    if candidate_boxes_norm:
+        for idx, b in enumerate(candidate_boxes_norm[:12], start=1):
+            by1, bx1, by2, bx2 = b
+            px1 = max(0, min(cw - 1, int(round(((bx1 - rx1_n) / roi_w) * cw))))
+            py1 = max(0, min(ch - 1, int(round(((by1 - ry1_n) / roi_h) * ch))))
+            px2 = max(px1 + 2, min(cw, int(round(((bx2 - rx1_n) / roi_w) * cw))))
+            py2 = max(py1 + 2, min(ch, int(round(((by2 - ry1_n) / roi_h) * ch))))
+            som_boxes_norm[idx] = b
+            cv2.rectangle(vis, (px1, py1), (px2, py2), (0, 255, 255), 2)
+            cv2.putText(
+                vis,
+                f"#{idx}",
+                (px1 + 2, max(14, py1 + 14)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (0, 0, 0),
+                3,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                vis,
+                f"#{idx}",
+                (px1 + 2, max(14, py1 + 14)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (0, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+
     scale = min(1.0, 1024.0 / max(ch, cw))
-    resized = cv2.resize(crop, (int(round(cw * scale)), int(round(ch * scale)))) if scale < 1.0 else crop
-    ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+    resized = cv2.resize(vis, (int(round(cw * scale)), int(round(ch * scale)))) if scale < 1.0 else vis
+    rw, rh = resized.shape[1], resized.shape[0]
+    ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
     if not ok:
         raise RuntimeError("Failed to encode JPEG frame")
     b64 = base64.b64encode(buf.tobytes()).decode("ascii")
 
-    prompt = (
-        f"Detect all visible items on the tray from these categories: {', '.join(classes)}. "
-        "Ignore the robot arm itself and the empty cardboard tray border. "
-        "Make every bounding box as TIGHT as possible around the exact visible edges of each object (no extra padding). "
-        'Return a JSON object with key "detections" containing a list of objects, each with: '
-        '"label" (string from the categories), '
-        '"confidence" (float 0..1), and '
-        '"box_2d" ([ymin, xmin, ymax, xmax] integers normalized to 0..1000 where 0,0 is top-left and 1000,1000 is bottom-right).'
-    )
+    if som_boxes_norm:
+        prompt = (
+            f"This cropped tray image is {rw}px wide (x: 0..{rw}) by {rh}px tall (y: 0..{rh}). "
+            f"Yellow numbered boxes #1..#{len(som_boxes_norm)} mark candidate objects. "
+            f"Categories: {', '.join(classes)}. "
+            "Return JSON with two keys:\n"
+            '1. "box_labels": object mapping each box number string (e.g. "1") to either one of the categories OR "ignore" (for robot arm, tray border, shadows, or duplicate boxes).\n'
+            '2. "extra_detections": list of any clearly visible items NOT covered by a yellow box (such as a clear fork/spoon), each as '
+            f'{{"label": str, "confidence": float, "x1": int (0..{rw}), "y1": int (0..{rh}), "x2": int (0..{rw}), "y2": int (0..{rh})}}.'
+        )
+    else:
+        prompt = (
+            f"This cropped tray image is {rw}px wide (x: 0..{rw}) by {rh}px tall (y: 0..{rh}). "
+            f"Detect all visible items inside the tray from: {', '.join(classes)}. "
+            "Ignore the robot gripper/arm and the cardboard tray border itself. "
+            'Return JSON: {"extra_detections": [{"label": str, "confidence": float, '
+            f'"x1": int (0..{rw}), "y1": int (0..{rh}), "x2": int (0..{rw}), "y2": int (0..{rh})}}]}}.'
+        )
+
     body: dict[str, Any] = {
         "model": model,
         "response_format": {"type": "json_object"},
@@ -529,24 +577,49 @@ async def call_openai_detect(
 
     raw_text = payload["choices"][0]["message"]["content"]
     raw = json.loads(raw_text)
-    items = raw.get("detections", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
     valid: list[dict[str, Any]] = []
-    roi_h = ry2_n - ry1_n
-    roi_w = rx2_n - rx1_n
-    for item in items if isinstance(items, list) else []:
-        box = item.get("box_2d")
+
+    if isinstance(raw, dict) and isinstance(raw.get("box_labels"), dict):
+        for k, v in raw["box_labels"].items():
+            lbl = str(v).strip()
+            if not lbl or lbl.lower() == "ignore":
+                continue
+            try:
+                idx = int(str(k).lstrip("#"))
+            except ValueError:
+                continue
+            if idx in som_boxes_norm:
+                valid.append(
+                    {
+                        "label": lbl,
+                        "confidence": 0.95,
+                        "box_2d": som_boxes_norm[idx],
+                    }
+                )
+
+    extras = (
+        raw.get("extra_detections")
+        or raw.get("detections")
+        or []
+        if isinstance(raw, dict)
+        else []
+    )
+    for item in extras if isinstance(extras, list) else []:
         raw_label = str(item.get("label", "")).strip()
-        if not raw_label or not any(ch.isalpha() for ch in raw_label):
+        if not raw_label or raw_label.lower() == "ignore" or not any(ch.isalpha() for ch in raw_label):
             continue
-        if isinstance(box, list) and len(box) == 4:
-            by1, bx1, by2, bx2 = [max(0.0, min(1000.0, float(v))) for v in box]
-            if by2 <= by1 + 5 or bx2 <= bx1 + 5:
+        if all(k in item for k in ("x1", "y1", "x2", "y2")):
+            x1 = max(0.0, min(float(rw), float(item["x1"])))
+            y1 = max(0.0, min(float(rh), float(item["y1"])))
+            x2 = max(0.0, min(float(rw), float(item["x2"])))
+            y2 = max(0.0, min(float(rh), float(item["y2"])))
+            if x2 <= x1 + 4 or y2 <= y1 + 4:
                 continue
             mapped = [
-                ry1_n + (by1 / 1000.0) * roi_h,
-                rx1_n + (bx1 / 1000.0) * roi_w,
-                ry1_n + (by2 / 1000.0) * roi_h,
-                rx1_n + (bx2 / 1000.0) * roi_w,
+                ry1_n + (y1 / rh) * roi_h,
+                rx1_n + (x1 / rw) * roi_w,
+                ry1_n + (y2 / rh) * roi_h,
+                rx1_n + (x2 / rw) * roi_w,
             ]
             valid.append(
                 {
@@ -884,13 +957,23 @@ class RealtimeTrackerService:
                     )
                     used_backend = "gemini"
                 else:
-                    # auto: prefer OpenAI if key is set, else local offline YOLOE-pf
+                    # auto: Set-of-Mark (pixel-exact local YOLOE boxes + gpt-5.4 semantic labels)
                     if self.openai_api_key:
                         try:
-                            detections, ms = await call_openai_detect(
-                                http, frame_copy, self.openai_api_key, self.openai_model, self.classes, self.roi
+                            cand_dets, _ = await asyncio.to_thread(
+                                self.local_detector.detect_sync, frame_copy, self.roi
                             )
-                            used_backend = f"openai:{self.openai_model}"
+                            cand_boxes = [d["box_2d"] for d in cand_dets]
+                            detections, ms = await call_openai_detect(
+                                http,
+                                frame_copy,
+                                self.openai_api_key,
+                                self.openai_model,
+                                self.classes,
+                                self.roi,
+                                candidate_boxes_norm=cand_boxes,
+                            )
+                            used_backend = f"som+openai:{self.openai_model}"
                         except Exception as err:
                             print(f"[openai] error ({err}); falling back to local-yoloe", flush=True)
                             detections, ms = await asyncio.to_thread(
