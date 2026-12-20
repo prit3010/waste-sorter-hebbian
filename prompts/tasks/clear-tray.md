@@ -49,7 +49,7 @@ rim or edge instead, with one finger on each side of it.
 
 | Item | Grasp | Notes |
 | --- | --- | --- |
-| Food pieces (peel, scraps) | Pinch the piece from above, at its thickest part. | Soft pieces squash: close fully, then check it lifted. Inside a box, descend in the middle, away from the walls. |
+| Food pieces (peel, scraps) | Pinch across the narrowest thick fold or stem from above. | Soft/flat pieces (peels, wrappers) compress easily: descend low enough to pinch underneath them, close fully, and if a grasp misses, inspect the wrist view to reason whether to go lower or rotate the jaws before retrying. Inside a box, descend in the middle, away from the walls. |
 | Burger box (open clamshell) | Pinch the top edge of its right side wall (smallest Y); use the upright lid's edge only if the right wall is blocked. | Empty it first. If the open box will not fit through the trash bin opening, report it rather than forcing it. |
 | Paper cup | Pinch the rim at its right edge (smallest Y): one finger inside the cup, one outside, jaws closing across the rim wall. | Light and tips over easily. Approach from directly above the rim, not from the side. |
 | Plate | Pinch the raised edge on its right side (smallest Y). | A flat plate may need the edge lifted first; report it if the edge is too low to grip. |

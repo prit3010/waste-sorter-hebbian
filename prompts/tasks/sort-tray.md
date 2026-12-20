@@ -95,7 +95,7 @@ or edge instead, one finger on each side of it.
 | --- | --- | --- |
 | Fork, spoon, knife | Across the handle's narrow width, near the middle | Just above the table |
 | Chopsticks | Across both sticks together, near the middle, if they lie side by side; otherwise one at a time | Just above the table |
-| Food piece | From above at its thickest part | Its middle; inside a box, descend in the middle, away from the walls |
+| Food piece | From above across its narrowest thick fold or stem | Low enough to pinch underneath soft/flat pieces; if a grasp misses, inspect the wrist view to reason whether to lower Z or rotate the jaws; inside a box, descend in the middle, away from the walls |
 | Cup | The rim at its right edge (smallest Y): one finger inside, one outside | The rim top, up to 70 mm, slight tilt allowed |
 | Plate, bowl | The raised edge or rim on its right side (smallest Y) | The edge top |
 | Burger box | The top of its right side wall (smallest Y); the upright lid's edge only if that wall is blocked | The edge top, up to 70 mm |
