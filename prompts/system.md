@@ -51,7 +51,11 @@ with the item's jaw yaw.
 
 ## Locating items: overhead image to robot coordinates
 
-Never guess positions in mm by eye. Convert from the `overhead` camera image:
+Never guess positions in mm by eye.
+
+**Primary source of truth:** When `[LIVE REAL-TIME TRAY DETECTIONS]` is present in the task prompt, use its `world_xy_mm` directly (it is computed live from the latest calibrated `homography.json` and active `roi.json`). Do NOT abort or stop the run because of small differences between `[LIVE REAL-TIME TRAY DETECTIONS]` and the static lookup table below — always trust `world_xy_mm` and verify alignment visually with the wrist camera.
+
+If `[LIVE REAL-TIME TRAY DETECTIONS]` is not present, convert from the `overhead` camera image:
 
 1. Find the item's centre in the overhead image as normalized coordinates
    `x, y` from 0 to 1000: `x` across the image from the left edge, `y` down the
@@ -80,10 +84,10 @@ Never guess positions in mm by eye. Convert from the `overhead` camera image:
 
    | Tray corner | Image `x, y` | Robot X, Y (mm) |
    | --- | --- | --- |
-   | Top left (corner 1) | 555, 503 | 336.9, -5.6 |
-   | Bottom left (corner 2) | 542, 783 | 338.1, 281.7 |
-   | Bottom right (corner 3) | 897, 761 | 138.5, 305.9 |
-   | Top right (corner 4) | 969, 489 | 138.5, 7.3 |
+   | Top left (corner 1) | 546, 512 | 336.9, -5.6 |
+   | Bottom left (corner 2) | 537, 793 | 338.1, 281.7 |
+   | Bottom right (corner 3) | 892, 778 | 138.5, 305.9 |
+   | Top right (corner 4) | 985, 504 | 138.5, 7.3 |
 
    Moving right in the image means lower robot X (towards the arm). Moving down
    in the image means higher robot Y (to the robot's left).
