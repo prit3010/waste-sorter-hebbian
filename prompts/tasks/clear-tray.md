@@ -49,7 +49,7 @@ rim or edge instead, with one finger on each side of it.
 
 | Item | Grasp | Notes |
 | --- | --- | --- |
-| Food pieces (peel, scraps) | Pinch across the narrowest thick fold or stem from above. | Soft/flat pieces (peels, wrappers) compress easily: descend low enough to pinch underneath them, close fully, and if a grasp misses, inspect the wrist view to reason whether to go lower or rotate the jaws before retrying. Inside a box, descend in the middle, away from the walls. |
+| Food pieces (peel, scraps) | Pinch the piece from above, at its thickest part. | Soft pieces squash: close fully, then check it lifted. Inside a box, descend in the middle, away from the walls. |
 | Burger box (open clamshell) | Pinch the top edge of its right side wall (smallest Y); use the upright lid's edge only if the right wall is blocked. | Empty it first. If the open box will not fit through the trash bin opening, report it rather than forcing it. |
 | Paper cup | Pinch the rim at its right edge (smallest Y): one finger inside the cup, one outside, jaws closing across the rim wall. | Light and tips over easily. Approach from directly above the rim, not from the side. |
 | Plate | Pinch the raised edge on its right side (smallest Y). | A flat plate may need the edge lifted first; report it if the edge is too low to grip. |
@@ -91,10 +91,7 @@ held and lifted. Otherwise retry job 1 with an adjusted grasp.
    [411.9, -159.0, 90.3], or for cutlery the utensils cutlery container
    [198.6, -204.1, 83.1].
 6. Same pose, open the gripper at least 0.3 wider than the grasp opening.
-7. Immediately return straight to Home using a joint-space goal ONLY:
-   `{"goal": {"joints_degrees": [-28.2, -26.9, -22.3, 102.4, -86.1]}, "max_joint_speed_degrees_per_second": 143}`
-   (same job, no extra pause or intermediate waypoint; do NOT use Cartesian
-   `position_mm` for Home because IK yaw limits can trigger `pose_limited`).
+7. Go straight to Home [205.8, 90.4, 201.6].
 
 Do not spend a turn checking the drop. Go on to the next item; act only if the
 next turn's images show the item outside the bin.

@@ -78,10 +78,7 @@ in the `purpose`.
    [411.9, -159.0, 90.3], or for cutlery the utensils cutlery container
    [198.6, -204.1, 83.1].
 6. Same pose, open the gripper at least 0.3 wider than the grasp opening.
-7. Immediately return straight to Home using a joint-space goal ONLY:
-   `{"goal": {"joints_degrees": [-28.2, -26.9, -22.3, 102.4, -86.1]}, "max_joint_speed_degrees_per_second": 143}`
-   (same job, no extra pause or intermediate waypoint; do NOT use Cartesian
-   `position_mm` for Home because IK yaw limits can trigger `pose_limited`).
+7. Go straight to Home [205.8, 90.4, 201.6].
 
 Do not spend a turn checking the drop. Go on to the next item; act only if the
 next turn's images show the item outside the bin.
@@ -95,7 +92,7 @@ or edge instead, one finger on each side of it.
 | --- | --- | --- |
 | Fork, spoon, knife | Across the handle's narrow width, near the middle | Just above the table |
 | Chopsticks | Across both sticks together, near the middle, if they lie side by side; otherwise one at a time | Just above the table |
-| Food piece | From above across its narrowest thick fold or stem | Low enough to pinch underneath soft/flat pieces; if a grasp misses, inspect the wrist view to reason whether to lower Z or rotate the jaws; inside a box, descend in the middle, away from the walls |
+| Food piece | From above at its thickest part | Its middle; inside a box, descend in the middle, away from the walls |
 | Cup | The rim at its right edge (smallest Y): one finger inside, one outside | The rim top, up to 70 mm, slight tilt allowed |
 | Plate, bowl | The raised edge or rim on its right side (smallest Y) | The edge top |
 | Burger box | The top of its right side wall (smallest Y); the upright lid's edge only if that wall is blocked | The edge top, up to 70 mm |

@@ -51,11 +51,7 @@ with the item's jaw yaw.
 
 ## Locating items: overhead image to robot coordinates
 
-Never guess positions in mm by eye.
-
-**Primary source of truth:** When `[LIVE REAL-TIME TRAY DETECTIONS]` is present in the task prompt, use its `world_xy_mm` directly (it is computed live from the latest calibrated `homography.json` and active `roi.json`). Do NOT abort or stop the run because of small differences between `[LIVE REAL-TIME TRAY DETECTIONS]` and the static lookup table below — always trust `world_xy_mm` and verify alignment visually with the wrist camera.
-
-If `[LIVE REAL-TIME TRAY DETECTIONS]` is not present, convert from the `overhead` camera image:
+Never guess positions in mm by eye. Convert from the `overhead` camera image:
 
 1. Find the item's centre in the overhead image as normalized coordinates
    `x, y` from 0 to 1000: `x` across the image from the left edge, `y` down the
@@ -67,18 +63,18 @@ If `[LIVE REAL-TIME TRAY DETECTIONS]` is not present, convert from the `overhead
 
    | y \ x | 525 | 575 | 625 | 675 | 725 | 775 | 825 | 875 | 925 | 975 |
    | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-   | 475 | 350, -31 | 328, -28 | 306, -26 | 284, -23 | 261, -20 | 237, -17 | 213, -14 | 188, -11 | 163, -8 | 137, -5 |
-   | 525 | 350, 12 | 327, 15 | 305, 19 | 281, 22 | 257, 25 | 233, 29 | 208, 32 | 183, 36 | 157, 39 | 130, 43 |
-   | 575 | 349, 58 | 326, 62 | 303, 65 | 279, 69 | 254, 73 | 229, 77 | 203, 81 | 177, 86 | 150, 90 | 122, 95 |
-   | 625 | 349, 106 | 325, 111 | 301, 115 | 276, 120 | 251, 124 | 225, 129 | 198, 134 | 171, 139 | 143, 144 | 114, 149 |
-   | 675 | 348, 157 | 324, 163 | 299, 168 | 273, 173 | 247, 179 | 220, 184 | 192, 190 | 164, 196 | 135, 202 | 106, 208 |
-   | 725 | 347, 212 | 322, 218 | 296, 224 | 270, 230 | 243, 237 | 215, 243 | 186, 250 | 157, 257 | 127, 264 | 96, 271 |
-   | 775 | 347, 270 | 321, 277 | 294, 284 | 267, 291 | 238, 299 | 210, 306 | 180, 314 | 150, 322 | 118, 330 | 86, 339 |
-   | 825 | 346, 332 | 319, 340 | 291, 348 | 263, 356 | 234, 365 | 204, 374 | 173, 383 | 142, 392 | 109, 401 | 76, 411 |
+   | 475 | 346, -36 | 326, -34 | 305, -32 | 284, -30 | 262, -28 | 240, -26 | 218, -24 | 195, -22 | 172, -20 | 148, -18 |
+   | 525 | 346, 4 | 325, 7 | 303, 9 | 281, 11 | 259, 14 | 236, 16 | 212, 18 | 189, 21 | 165, 24 | 140, 26 |
+   | 575 | 346, 47 | 324, 50 | 301, 53 | 278, 56 | 255, 59 | 231, 62 | 207, 65 | 182, 68 | 157, 71 | 131, 74 |
+   | 625 | 345, 94 | 322, 97 | 299, 100 | 275, 104 | 251, 107 | 226, 111 | 201, 115 | 175, 118 | 149, 122 | 122, 126 |
+   | 675 | 345, 144 | 321, 148 | 297, 152 | 272, 156 | 247, 160 | 221, 165 | 194, 169 | 167, 173 | 140, 178 | 111, 183 |
+   | 725 | 345, 199 | 320, 203 | 294, 208 | 268, 213 | 242, 218 | 215, 223 | 187, 228 | 159, 234 | 130, 239 | 100, 245 |
+   | 775 | 344, 258 | 318, 263 | 292, 269 | 265, 275 | 237, 281 | 208, 287 | 179, 293 | 149, 300 | 119, 306 | 88, 313 |
+   | 825 | 344, 323 | 317, 329 | 289, 336 | 260, 343 | 231, 350 | 201, 357 | 170, 365 | 139, 372 | 107, 380 | 74, 388 |
 
-   Exact formula, if you prefer to calculate (with w = 1 - 0.00014980·x - 0.00040092·y):
-   - X = (-0.366403·x - 0.147252·y + 518.241) / w
-   - Y = (0.042092·x + 0.624814·y - 341.382) / w
+   Exact formula, if you prefer to calculate (with w = 1 - 0.00012054·x - 0.00049339·y):
+   - X = (-0.326787·x - 0.173884·y + 497.187) / w
+   - Y = (0.029817·x + 0.560333·y - 306.943) / w
 
    Both come from the four tray corners touched by the arm and match them exactly:
 
