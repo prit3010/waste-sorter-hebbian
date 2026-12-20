@@ -39,10 +39,12 @@ own container-clearing procedure.
 
 ```
 prompts/
-├── system.md              # Loaded on every run: the workspace layout and the
-│                          # rules that keep runs fast (few turns, whole motions)
+├── system.md              # Loaded on every run: workspace positions, heights,
+│                          # grasp and gripper-opening rules, speed rules
 └── tasks/
-    └── clear-tray.md      # Loaded when a task starts with /clear-tray
+    ├── clear-tray.md      # /clear-tray: empty each container, then bin it
+    └── sort-tray.md       # /sort-tray: sort every tray item automatically,
+                           # kind by kind, same kinds together
 patches/
 └── load-prompt-files.patch  # Makes the RUA TypeScript agent read prompts/
 ```
@@ -142,6 +144,16 @@ Positions are in millimetres in the robot's world frame: +X forward from the bas
 
 The **Plan** panel fills in on the first turn, with one step per container.
 
+To sort the whole tray without approving each item, type:
+
+```
+/sort-tray sort everything in the tray
+```
+
+The robot lists every item with an ID such as `fork-1`, sorts them kind by kind
+(cutlery, food waste, cups, then containers), names each target before picking
+it and drops items of the same kind together.
+
 A task without a `/name` prefix still loads `system.md`, but not the tray procedure.
 
 ## Add your own task
@@ -152,8 +164,9 @@ A task without a `/name` prefix still loads `system.md`, but not the tray proced
 
 Write the task file as steps for the robot: what to look for, the order to work in,
 and what to do when a grasp fails or an item doesn't fit. Use `clear-tray.md` as a
-template. Its **One item, one turn** section keeps runs fast: every pick-and-drop is
-one job instead of many small moves.
+template. Its **One item, two jobs** section keeps runs fast while staying
+safe: each item is grabbed and lifted 50 mm in one job, the grip is checked, then
+carried and dropped in a second job.
 
 Put anything every task needs, such as the workspace layout, in `system.md`
 instead.
