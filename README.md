@@ -4,6 +4,12 @@ Prompt files, sorting skills, real-time vision tracking, and tray calibration th
 agent to clear a food tray with an SO-101 arm: remove food residue from each plate,
 bowl or burger box, throw it into a trash bin, then throw the container away.
 
+## Demo
+
+[![Hawker Waste Sorter 5x Demo](demo/demo_preview.gif)](demo/demo_5x.mp4)
+
+**[▶ Watch full HD 5x demo video (1m 08s, 720p MP4)](demo/demo_5x.mp4)** — synced Overhead Camera, Real-Time Detection (`YOLOE-11s-seg` + `GPT-5.4` with mask distance-transform centroid), and Wrist Camera (`host1_arm6_wrist`).
+
 They plug into the RUA browser viewer. You type the task in the viewer as usual,
 starting it with `/clear-tray`.
 

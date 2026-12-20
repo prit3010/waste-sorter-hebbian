@@ -15,3 +15,5 @@ roi.json
 .gemini_key
 bins.json
 home.json
+.openai_key
+recordings/

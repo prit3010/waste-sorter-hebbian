@@ -71,21 +71,38 @@ class SceneMap:
             rdata = json.loads(r_path.read_text())
             for zname, zb in (rdata.get("zones") or {}).items():
                 if isinstance(zb, list) and len(zb) == 4:
-                    zones[str(zname)] = [float(v) for v in zb]
+                    if all(isinstance(v, (int, float)) for v in zb):
+                        zones[str(zname)] = [float(v) for v in zb]
+                    elif all(isinstance(pt, list) and len(pt) == 2 for pt in zb):
+                        xs = [float(pt[0]) for pt in zb]
+                        ys = [float(pt[1]) for pt in zb]
+                        zones[str(zname)] = [min(ys), min(xs), max(ys), max(xs)]
 
         return cls(H=H, frame_size=frame_size, bins=bins, zones=zones, arm_name=arm_name)
 
-    def pixel_to_world_mm(self, u: float, v: float) -> list[float]:
+    def pixel_to_world_mm(
+        self, u: float, v: float, source_frame_size: tuple[int, int] | None = None
+    ) -> list[float]:
         if self.H is None:
             raise ValueError("No homography.json loaded; run `calibrate_tray.py record-tray` first.")
-        pt = np.array([[[float(u), float(v)]]], dtype=np.float64)
+        pu, pv = float(u), float(v)
+        if (
+            source_frame_size is not None
+            and self.frame_size is not None
+            and source_frame_size[0] > 0
+            and source_frame_size[1] > 0
+        ):
+            pu = pu * (self.frame_size[0] / source_frame_size[0])
+            pv = pv * (self.frame_size[1] / source_frame_size[1])
+        pt = np.array([[[pu, pv]]], dtype=np.float64)
         world = cv2.perspectiveTransform(pt, self.H)[0][0]
         return [round(float(world[0]), 1), round(float(world[1]), 1)]
 
     def box_to_world_mm(
         self, box_2d: list[float], frame_size: tuple[int, int] | None = None
     ) -> list[float]:
-        fs = frame_size or self.frame_size
+        # Always project normalized 0..1000 coords using the calibration frame_size!
+        fs = self.frame_size or frame_size
         if fs is None:
             raise ValueError("Unknown frame_size for box_2d projection.")
         ymin, xmin, ymax, xmax = [float(v) for v in box_2d]

@@ -98,6 +98,10 @@ def load_tray_corners_norm() -> list[tuple[str, list[float]]]:
     tray = (data.get("zones") or {}).get("tray") or data.get("roi")
     if not tray or len(tray) != 4:
         sys.exit("No 'tray' ROI found in roi.json. Draw Tray ROI in the Viewer first.")
+    # Support both 4-point polygon [[x,y], ...] and legacy [ymin, xmin, ymax, xmax]
+    if all(isinstance(pt, list) and len(pt) == 2 for pt in tray):
+        names = ["corner_1", "corner_2", "corner_3", "corner_4"]
+        return [(names[i], [float(tray[i][0]), float(tray[i][1])]) for i in range(4)]
     y1, x1, y2, x2 = [float(v) for v in tray]
     return [
         ("top_left", [x1, y1]),
