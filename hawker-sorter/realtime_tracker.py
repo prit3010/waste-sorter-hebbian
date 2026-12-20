@@ -838,7 +838,7 @@ class RealtimeTrackerService:
         opts = rtc.TrackPublishOptions(
             source=rtc.TrackSource.SOURCE_CAMERA,
             simulcast=False,
-            video_encoding=rtc.VideoEncoding(max_bitrate=1_500_000, max_framerate=20),
+            video_encoding=rtc.VideoEncoding(max_bitrate=4_000_000, max_framerate=20),
         )
         await room.local_participant.publish_track(track, opts)
         self._pub_room = room
@@ -1001,10 +1001,8 @@ class RealtimeTrackerService:
                         annotated_bgr = draw_overlay(
                             bgr, self.tracker.tracks, self.fps, self.H, self.last_error, self.roi, self.zones
                         )
-                        # Keep published video <= 720px long edge with even dimensions for clean software WebRTC encoding
-                        pub_scale = min(1.0, 720.0 / max(w, h))
-                        pw = max(2, int(round(w * pub_scale)) & ~1)
-                        ph = max(2, int(round(h * pub_scale)) & ~1)
+                        pw = max(2, w & ~1)
+                        ph = max(2, h & ~1)
                         if pw != w or ph != h:
                             annotated_bgr = cv2.resize(annotated_bgr, (pw, ph), interpolation=cv2.INTER_AREA)
                         await self.ensure_publisher(pw, ph)
