@@ -1,5 +1,5 @@
 diff --git a/examples/typescript/viewer/server/src/server.ts b/examples/typescript/viewer/server/src/server.ts
-index 7b3604a..e5d645f 100644
+index 7b3604a..8aa6067 100644
 --- a/examples/typescript/viewer/server/src/server.ts
 +++ b/examples/typescript/viewer/server/src/server.ts
 @@ -4,7 +4,7 @@ import { bodyLimit } from "hono/body-limit";
@@ -43,7 +43,7 @@ index 7b3604a..e5d645f 100644
  export interface AppOptions {
    manager: RunManager;
    allowedOrigins: string[];
-@@ -51,6 +76,178 @@ export function createApp({
+@@ -51,6 +76,203 @@ export function createApp({
    });
  
    app.get("/api/health", (context) => context.json({ ok: true }));
@@ -100,11 +100,38 @@ index 7b3604a..e5d645f 100644
 +        context.req.header("X-Model-Api-Key")?.trim() ||
 +        process.env["GEMINI_API_KEY"]?.trim() ||
 +        process.env["GOOGLE_API_KEY"]?.trim();
++      const base64Data = body.data.image_base64.replace(
++        /^data:image\/[a-zA-Z+]+;base64,/,
++        "",
++      );
++
++      async function tryLocalOfflineDetect(): Promise<Response | null> {
++        try {
++          const localResp = await fetch("http://127.0.0.1:8795/detect", {
++            method: "POST",
++            headers: { "Content-Type": "application/json" },
++            body: JSON.stringify({ image_base64: base64Data }),
++            signal: AbortSignal.timeout(10_000),
++          });
++          if (localResp.ok) {
++            return new Response(await localResp.text(), {
++              status: 200,
++              headers: { "Content-Type": "application/json" },
++            });
++          }
++        } catch {
++          // Local tracker offline
++        }
++        return null;
++      }
++
 +      if (!apiKey) {
++        const local = await tryLocalOfflineDetect();
++        if (local) return local;
 +        return context.json(
 +          {
 +            detail:
-+              "Gemini API key not configured. Add your Gemini key in Settings or set GEMINI_API_KEY.",
++              "Gemini API key not configured and local offline detector (:8795) is unavailable.",
 +          },
 +          400,
 +        );
@@ -121,10 +148,6 @@ index 7b3604a..e5d645f 100644
 +          ? body.data.classes
 +          : DEFAULT_DETECT_CLASSES;
 +      const model = body.data.model ?? "gemini-3.5-flash-lite";
-+      const base64Data = body.data.image_base64.replace(
-+        /^data:image\/[a-zA-Z+]+;base64,/,
-+        "",
-+      );
 +      const prompt =
 +        `Detect all visible items on the table/tray from these categories: ${classes.join(", ")}. ` +
 +        "Ignore the robot arm itself. " +
@@ -179,6 +202,8 @@ index 7b3604a..e5d645f 100644
 +      }
 +      const inferenceMs = Math.round(performance.now() - started);
 +      if (!response) {
++        const local = await tryLocalOfflineDetect();
++        if (local) return local;
 +        return context.json({ detail: lastErrorText }, 502);
 +      }
 +      const payload = (await response.json()) as {
@@ -222,7 +247,7 @@ index 7b3604a..e5d645f 100644
    app.get("/api/model-providers", (context) =>
      context.json(
        PROVIDERS.map((provider) => ({
-@@ -74,10 +271,54 @@ export function createApp({
+@@ -74,10 +296,54 @@ export function createApp({
      async (context) => {
        const body = await readJson(context.req.json(), runRequestSchema);
        if (!body.success) return context.json({ detail: body.detail }, 400);

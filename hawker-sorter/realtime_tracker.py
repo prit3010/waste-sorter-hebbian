@@ -476,6 +476,119 @@ def get_rua_camera_invite(camera_name: str) -> tuple[str, str]:
     return data["server_url"], data["token"]
 
 
+HAWKER_LABEL_MAP: list[tuple[tuple[str, ...], str]] = [
+    (("napkin", "tissue", "paper towel", "towel", "wipe", "paper", "cloth"), "tissue"),
+    (("banana", "peel", "fruit", "food", "bread", "meat", "vegetable", "scrap", "trash", "garbage", "rubbish", "wrapper"), "food rubbish"),
+    (("fork", "spoon", "chopstick", "knife", "utensil", "cutlery", "spatula", "ladle", "tongs"), "cutlery"),
+    (("cup", "mug", "tumbler", "glass", "bottle", "can", "thimble", "beaker"), "cup"),
+    (("bowl", "pot", "basin", "soup"), "bowl"),
+    (("plate", "dish", "saucer", "platter"), "plate"),
+    (("box", "carton", "container", "takeout", "package", "clamshell"), "food container"),
+]
+
+# LVIS labels that are almost always background/room/arm artifacts when looking at a tabletop tray
+IGNORE_RAW_LABELS = {
+    "laundry room",
+    "bathroom mirror",
+    "mirror",
+    "wall",
+    "floor",
+    "table",
+    "desk",
+    "countertop",
+    "ceiling",
+    "door",
+    "window",
+    "room",
+    "person",
+    "hand",
+    "arm",
+}
+
+
+def map_raw_label_to_hawker(raw_label: str) -> str:
+    low = raw_label.strip().lower()
+    for keywords, mapped in HAWKER_LABEL_MAP:
+        if any(k in low for k in keywords):
+            return mapped
+    return "food rubbish"
+
+
+class LocalYoloeDetector:
+    """100% offline CPU detector using yoloe-11s-seg-pf.pt (~250ms/frame after warmup)."""
+
+    def __init__(self, model_path: str = "yoloe-11s-seg-pf.pt", conf: float = 0.14, imgsz: int = 512) -> None:
+        self.model_path = model_path
+        self.conf = conf
+        self.imgsz = imgsz
+        self._model: Any = None
+
+    def _ensure_loaded(self) -> Any:
+        if self._model is None:
+            from ultralytics import YOLOE
+
+            p = Path(self.model_path)
+            if not p.exists() and (HERE / self.model_path).exists():
+                p = HERE / self.model_path
+            print(f"[local-yoloe] Loading offline model {p}...", flush=True)
+            self._model = YOLOE(str(p))
+        return self._model
+
+    def detect_sync(
+        self, bgr: np.ndarray, roi: list[float] | None = None
+    ) -> tuple[list[dict[str, Any]], float]:
+        model = self._ensure_loaded()
+        h, w = bgr.shape[:2]
+        crop = bgr
+        ry1_n, rx1_n, ry2_n, rx2_n = 0.0, 0.0, 1000.0, 1000.0
+        if roi is not None and len(roi) == 4:
+            ry1_n, rx1_n, ry2_n, rx2_n = [float(v) for v in roi]
+            cy1 = max(0, min(h - 2, int(round(ry1_n / 1000.0 * h))))
+            cx1 = max(0, min(w - 2, int(round(rx1_n / 1000.0 * w))))
+            cy2 = max(cy1 + 2, min(h, int(round(ry2_n / 1000.0 * h))))
+            cx2 = max(cx1 + 2, min(w, int(round(rx2_n / 1000.0 * w))))
+            crop = bgr[cy1:cy2, cx1:cx2]
+
+        ch, cw = crop.shape[:2]
+        crop_area = float(max(1, ch * cw))
+        roi_h = ry2_n - ry1_n
+        roi_w = rx2_n - rx1_n
+
+        t0 = time.perf_counter()
+        result = model.predict(crop, conf=self.conf, imgsz=self.imgsz, device="cpu", verbose=False)[0]
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        valid: list[dict[str, Any]] = []
+        if result.boxes is None:
+            return valid, elapsed_ms
+
+        for box in result.boxes:
+            x1, y1, x2, y2 = [float(v) for v in box.xyxy[0].tolist()]
+            area_ratio = ((x2 - x1) * (y2 - y1)) / crop_area
+            # Filter out giant boxes that cover the whole tray/background or tiny noise
+            if area_ratio > 0.55 or area_ratio < 0.004:
+                continue
+            raw_label = str(result.names[int(box.cls[0].item())]).strip().lower()
+            conf = float(box.conf[0].item())
+            if raw_label in IGNORE_RAW_LABELS and area_ratio > 0.20:
+                continue
+            label = map_raw_label_to_hawker(raw_label)
+            mapped = [
+                ry1_n + (y1 / ch) * roi_h,
+                rx1_n + (x1 / cw) * roi_w,
+                ry1_n + (y2 / ch) * roi_h,
+                rx1_n + (x2 / cw) * roi_w,
+            ]
+            valid.append(
+                {
+                    "label": label,
+                    "confidence": round(conf, 3),
+                    "box_2d": mapped,
+                }
+            )
+        return valid, elapsed_ms
+
+
 class RealtimeTrackerService:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -488,7 +601,9 @@ class RealtimeTrackerService:
         ).strip()
         self.classes: list[str] = [c.strip() for c in args.classes.split(",") if c.strip()]
         self.detect_interval: float = args.detect_interval
+        self.detector_mode: str = args.detector
         self.model: str = args.model
+        self.local_detector = LocalYoloeDetector(model_path=args.yoloe_model)
         self.H = load_homography(args.homography)
         self.roi_file: Path = HERE / "roi.json"
         self.zones: dict[str, list[float]] = self._load_zones()
@@ -630,20 +745,46 @@ class RealtimeTrackerService:
                 if self.latest_bgr is None:
                     await asyncio.sleep(0.25)
                     continue
-                if not self.api_key:
-                    self.last_error = "Set GEMINI_API_KEY or POST /config {api_key}"
-                    await asyncio.sleep(1.0)
-                    continue
 
                 frame_copy = self.latest_bgr.copy()
-                detections, ms = await call_gemini_detect(
-                    http, frame_copy, self.api_key, self.model, self.classes, self.roi
-                )
+                detections: list[dict[str, Any]] = []
+                ms = 0.0
+                used_backend = self.detector_mode
+
+                if self.detector_mode == "local":
+                    detections, ms = await asyncio.to_thread(
+                        self.local_detector.detect_sync, frame_copy, self.roi
+                    )
+                    used_backend = "local-yoloe"
+                elif self.detector_mode == "gemini":
+                    if not self.api_key:
+                        self.last_error = "Set GEMINI_API_KEY or switch to --detector local"
+                        await asyncio.sleep(1.0)
+                        continue
+                    detections, ms = await call_gemini_detect(
+                        http, frame_copy, self.api_key, self.model, self.classes, self.roi
+                    )
+                    used_backend = "gemini"
+                else:
+                    # auto: try Gemini if key is set, automatically fall back to local offline YOLOE on 429/503
+                    try:
+                        if not self.api_key:
+                            raise RuntimeError("no_key")
+                        detections, ms = await call_gemini_detect(
+                            http, frame_copy, self.api_key, self.model, self.classes, self.roi
+                        )
+                        used_backend = "gemini"
+                    except Exception:
+                        detections, ms = await asyncio.to_thread(
+                            self.local_detector.detect_sync, frame_copy, self.roi
+                        )
+                        used_backend = "local-yoloe"
+
                 self.tracker.update_from_detections(frame_copy, detections)
                 self.last_detect_ms = ms
                 self.last_error = None
                 print(
-                    f"[gemini] {len(detections)} items in {ms:.0f}ms: "
+                    f"[{used_backend}] {len(detections)} items in {ms:.0f}ms: "
                     + ", ".join(f"{d['label']}({d['confidence']:.2f})" for d in detections),
                     flush=True,
                 )
@@ -661,12 +802,13 @@ class RealtimeTrackerService:
             except Exception as err:
                 msg = str(err)
                 self.last_error = msg
-                print(f"[gemini] error: {msg}", flush=True)
+                print(f"[detector] error: {msg}", flush=True)
                 if "429" in msg or "503" in msg:
                     await asyncio.sleep(15.0)
                     continue
 
-            await asyncio.sleep(max(1.0, self.detect_interval))
+            interval = 1.5 if self.detector_mode == "local" else max(1.0, self.detect_interval)
+            await asyncio.sleep(interval)
 
     async def consume_video_track(self, track: rtc.Track, disconnected: asyncio.Event) -> None:
         print(f"[subscriber] Consuming video track from '{self.args.source_camera}'", flush=True)
@@ -934,11 +1076,37 @@ class RealtimeTrackerService:
                 headers={"Access-Control-Allow-Origin": "*"},
             )
 
+        async def handle_detect(request: web.Request) -> web.Response:
+            body = await request.json()
+            b64 = str(body.get("image_base64", ""))
+            if "," in b64:
+                b64 = b64.split(",", 1)[1]
+            arr = np.frombuffer(base64.b64decode(b64), dtype=np.uint8)
+            bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if bgr is None:
+                return web.json_response({"detail": "Invalid JPEG image"}, status=400)
+            dets, ms = await asyncio.to_thread(self.local_detector.detect_sync, bgr, None)
+            out = [
+                {
+                    "id": i + 1,
+                    "label": d["label"],
+                    "confidence": d["confidence"],
+                    "box_2d": [round(v, 1) for v in d["box_2d"]],
+                }
+                for i, d in enumerate(dets)
+            ]
+            return web.json_response(
+                {"model": "local-yoloe-pf", "inference_ms": round(ms, 1), "detections": out},
+                headers={"Access-Control-Allow-Origin": "*"},
+            )
+
         app.router.add_get("/health", handle_health)
         app.router.add_get("/detections/latest", handle_latest)
         app.router.add_get("/detections/stream", handle_ws)
         app.router.add_post("/config", handle_config)
         app.router.add_options("/config", handle_options)
+        app.router.add_post("/detect", handle_detect)
+        app.router.add_options("/detect", handle_options)
         app.router.add_post("/restart", handle_restart)
         app.router.add_options("/restart", handle_options)
 
@@ -979,6 +1147,8 @@ def main() -> None:
     parser.add_argument("--host", default="0.0.0.0", help="Host to bind downstream HTTP/WS server")
     parser.add_argument("--port", type=int, default=8795, help="Port for downstream HTTP/WS server")
     parser.add_argument("--detect-interval", type=float, default=6.0, help="Seconds between Gemini label refreshes")
+    parser.add_argument("--detector", choices=["local", "gemini", "auto"], default="local", help="Detector backend (default: local offline YOLOE-pf)")
+    parser.add_argument("--yoloe-model", default="yoloe-11s-seg-pf.pt", help="Local offline YOLOE model file")
     parser.add_argument("--model", default="gemini-3.5-flash-lite", help="Gemini model name")
     parser.add_argument("--classes", default=",".join(DEFAULT_CLASSES), help="Comma-separated target classes")
     parser.add_argument("--api-key", default="", help="Gemini API key (or set GEMINI_API_KEY)")
