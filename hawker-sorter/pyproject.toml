@@ -1,0 +1,27 @@
+[project]
+name = "hawker-sorter"
+version = "0.1.0"
+description = "Hawker tray sorter vision detection and RUA helper"
+requires-python = ">=3.11"
+dependencies = [
+    "torch",
+    "torchvision",
+    "ultralytics>=8.3.90",
+    "onnxruntime",
+    "opencv-python-headless",
+    "pillow",
+    "numpy",
+    "google-genai",
+    "clip @ git+https://github.com/ultralytics/CLIP.git",
+    "livekit",
+    "aiohttp",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }

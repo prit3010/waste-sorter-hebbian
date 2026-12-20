@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+*.pt
+*.ts
+*.onnx
+weights/
+snapshots/
+node_modules/
+.env
+.env.*
+spots.json
+homography.json

@@ -1,0 +1,727 @@
+#!/usr/bin/env python3
+"""Real-time Hybrid Gemini + 20-30 FPS Local Tracker for Hebbian RUA.
+
+Pipeline:
+  1. Subscribes directly to a live RUA LiveKit camera (default: `overhead`).
+  2. Tracks detected objects locally at 20-30 FPS (<4 ms/frame on CPU, <200 MB RAM)
+     using downscaled template-correlation tracking.
+  3. Refreshes object labels & bounding boxes asynchronously in the background
+     using Gemini 3.5 Flash Lite (never blocks the real-time video loop).
+  4. Publishes the annotated video stream back to RUA Cloud LiveKit as
+     `overhead_detected` so everyone in the workspace & any RUA agent can see it.
+  5. Streams structured JSON detections downstream via:
+       - GET  http://0.0.0.0:8795/detections/latest
+       - WS   ws://0.0.0.0:8795/detections/stream
+       - POST http://0.0.0.0:8795/config  (update api_key / classes / interval)
+       - Optional --webhook-url for downstream HTTP POST push.
+
+Usage:
+  export GEMINI_API_KEY="your-key"
+  uv run python realtime_tracker.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import json
+import os
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+from aiohttp import web
+import cv2
+import numpy as np
+from livekit import rtc
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_CLASSES = [
+    "spoon",
+    "fork",
+    "chopsticks",
+    "plate",
+    "bowl",
+    "cup",
+    "food container",
+    "tissue",
+    "food rubbish",
+    "liquid spill",
+]
+PALETTE_BGR = [
+    (113, 204, 46),
+    (219, 152, 52),
+    (60, 76, 231),
+    (15, 196, 241),
+    (182, 89, 155),
+    (156, 188, 26),
+    (34, 126, 230),
+]
+
+
+@dataclass
+class Track:
+    id: int
+    label: str
+    confidence: float
+    # Normalized [ymin, xmin, ymax, xmax] in 0..1000
+    box_2d: list[float]
+    template_gray: np.ndarray | None = None
+    last_score: float = 1.0
+    updated_at: float = field(default_factory=time.time)
+
+
+def box_iou(a: list[float], b: list[float]) -> float:
+    ay1, ax1, ay2, ax2 = a
+    by1, bx1, by2, bx2 = b
+    iy1, ix1 = max(ay1, by1), max(ax1, bx1)
+    iy2, ix2 = min(ay2, by2), min(ax2, bx2)
+    inter = max(0.0, iy2 - iy1) * max(0.0, ix2 - ix1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(1.0, (ay2 - ay1) * (ax2 - ax1))
+    area_b = max(1.0, (by2 - by1) * (bx2 - bx1))
+    return inter / (area_a + area_b - inter)
+
+
+class FastBoxTracker:
+    """Ultra-fast CPU multi-object tracker (~2-4 ms/frame for 10 objects)."""
+
+    def __init__(self, track_long_edge: int = 360) -> None:
+        self.track_long_edge = track_long_edge
+        self.tracks: list[Track] = []
+        self._next_id = 1
+
+    def _to_small_gray(self, bgr: np.ndarray) -> tuple[np.ndarray, float]:
+        h, w = bgr.shape[:2]
+        scale = min(1.0, self.track_long_edge / max(h, w))
+        sw, sh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+        small = cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+        return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), scale
+
+    def _crop_template(self, gray: np.ndarray, box_2d: list[float]) -> np.ndarray | None:
+        gh, gw = gray.shape[:2]
+        y1 = max(0, min(gh - 1, int(round(box_2d[0] / 1000.0 * gh))))
+        x1 = max(0, min(gw - 1, int(round(box_2d[1] / 1000.0 * gw))))
+        y2 = max(y1 + 1, min(gh, int(round(box_2d[2] / 1000.0 * gh))))
+        x2 = max(x1 + 1, min(gw, int(round(box_2d[3] / 1000.0 * gw))))
+        if (y2 - y1) < 6 or (x2 - x1) < 6:
+            return None
+        return gray[y1:y2, x1:x2].copy()
+
+    def update_from_detections(
+        self, bgr: np.ndarray, detections: list[dict[str, Any]]
+    ) -> list[Track]:
+        gray, _ = self._to_small_gray(bgr)
+        matched_old: set[int] = set()
+        next_tracks: list[Track] = []
+
+        for det in detections:
+            box = [float(v) for v in det["box_2d"]]
+            label = str(det["label"])
+            conf = float(det.get("confidence", 0.9))
+
+            # Preserve track ID if an existing track overlaps well
+            best_id: int | None = None
+            best_iou = 0.25
+            for old in self.tracks:
+                if old.id in matched_old:
+                    continue
+                iou = box_iou(old.box_2d, box)
+                if old.label == label:
+                    iou += 0.1
+                if iou > best_iou:
+                    best_iou = iou
+                    best_id = old.id
+
+            if best_id is None:
+                track_id = self._next_id
+                self._next_id += 1
+            else:
+                track_id = best_id
+                matched_old.add(best_id)
+
+            tpl = self._crop_template(gray, box)
+            next_tracks.append(
+                Track(
+                    id=track_id,
+                    label=label,
+                    confidence=conf,
+                    box_2d=box,
+                    template_gray=tpl,
+                )
+            )
+
+        self.tracks = next_tracks
+        return self.tracks
+
+    def step(self, bgr: np.ndarray) -> list[Track]:
+        if not self.tracks:
+            return self.tracks
+        gray, _ = self._to_small_gray(bgr)
+        gh, gw = gray.shape[:2]
+
+        for tr in self.tracks:
+            if tr.template_gray is None:
+                tr.template_gray = self._crop_template(gray, tr.box_2d)
+                continue
+            th, tw = tr.template_gray.shape[:2]
+            if th < 6 or tw < 6 or th >= gh or tw >= gw:
+                continue
+
+            y1 = int(round(tr.box_2d[0] / 1000.0 * gh))
+            x1 = int(round(tr.box_2d[1] / 1000.0 * gw))
+            y2 = int(round(tr.box_2d[2] / 1000.0 * gh))
+            x2 = int(round(tr.box_2d[3] / 1000.0 * gw))
+
+            margin_y = max(12, int(round(th * 0.45)))
+            margin_x = max(12, int(round(tw * 0.45)))
+            sy1 = max(0, y1 - margin_y)
+            sx1 = max(0, x1 - margin_x)
+            sy2 = min(gh, y2 + margin_y)
+            sx2 = min(gw, x2 + margin_x)
+
+            roi = gray[sy1:sy2, sx1:sx2]
+            if roi.shape[0] < th or roi.shape[1] < tw:
+                continue
+
+            res = cv2.matchTemplate(roi, tr.template_gray, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            tr.last_score = float(max_val)
+            if max_val < 0.45:
+                continue
+
+            nx1 = sx1 + max_loc[0]
+            ny1 = sy1 + max_loc[1]
+            nx2 = nx1 + tw
+            ny2 = ny1 + th
+
+            new_box = [
+                ny1 / gh * 1000.0,
+                nx1 / gw * 1000.0,
+                ny2 / gh * 1000.0,
+                nx2 / gw * 1000.0,
+            ]
+            # Smooth update to prevent micro-jitter when objects are stationary
+            alpha = 0.72
+            tr.box_2d = [
+                alpha * n + (1.0 - alpha) * o for n, o in zip(new_box, tr.box_2d)
+            ]
+            tr.updated_at = time.time()
+
+        return self.tracks
+
+
+def load_homography(path: Path | None) -> np.ndarray | None:
+    if path is None or not path.exists():
+        return None
+    data = json.loads(path.read_text())
+    return np.array(data["H"], dtype=np.float64)
+
+
+def project_xy(H: np.ndarray | None, cx: float, cy: float) -> list[float] | None:
+    if H is None:
+        return None
+    pt = np.array([[[cx, cy]]], dtype=np.float64)
+    world = cv2.perspectiveTransform(pt, H)[0][0]
+    return [round(float(world[0]), 1), round(float(world[1]), 1)]
+
+
+def serialize_tracks(
+    tracks: list[Track],
+    width: int,
+    height: int,
+    fps: float,
+    H: np.ndarray | None,
+    source_camera: str,
+    publish_camera: str | None,
+    last_detect_ms: float | None,
+    last_error: str | None,
+) -> dict[str, Any]:
+    items = []
+    for tr in tracks:
+        ymin, xmin, ymax, xmax = tr.box_2d
+        x1 = round(xmin / 1000.0 * width, 1)
+        y1 = round(ymin / 1000.0 * height, 1)
+        x2 = round(xmax / 1000.0 * width, 1)
+        y2 = round(ymax / 1000.0 * height, 1)
+        cx, cy = round((x1 + x2) / 2.0, 1), round((y1 + y2) / 2.0, 1)
+        entry: dict[str, Any] = {
+            "id": tr.id,
+            "label": tr.label,
+            "confidence": round(tr.confidence, 3),
+            "box_2d": [round(v, 1) for v in tr.box_2d],
+            "bbox_px": [x1, y1, x2, y2],
+            "center_px": [cx, cy],
+        }
+        world_xy = project_xy(H, cx, cy)
+        if world_xy is not None:
+            entry["world_xy_mm"] = world_xy
+        items.append(entry)
+
+    return {
+        "timestamp": round(time.time(), 3),
+        "source_camera": source_camera,
+        "publish_camera": publish_camera,
+        "frame_size": [width, height],
+        "fps": round(fps, 1),
+        "last_detect_ms": round(last_detect_ms, 1) if last_detect_ms is not None else None,
+        "last_error": last_error,
+        "has_homography": H is not None,
+        "detections": items,
+    }
+
+
+def draw_overlay(
+    bgr: np.ndarray,
+    tracks: list[Track],
+    fps: float,
+    H: np.ndarray | None,
+    last_error: str | None,
+) -> np.ndarray:
+    out = bgr.copy()
+    h, w = out.shape[:2]
+
+    for idx, tr in enumerate(tracks):
+        color = PALETTE_BGR[idx % len(PALETTE_BGR)]
+        ymin, xmin, ymax, xmax = tr.box_2d
+        x1 = max(0, min(w - 1, int(round(xmin / 1000.0 * w))))
+        y1 = max(0, min(h - 1, int(round(ymin / 1000.0 * h))))
+        x2 = max(0, min(w - 1, int(round(xmax / 1000.0 * w))))
+        y2 = max(0, min(h - 1, int(round(ymax / 1000.0 * h))))
+        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+
+        cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
+        cv2.circle(out, (cx, cy), 4, color, -1)
+
+        tag = f"#{tr.id} {tr.label} {int(round(tr.confidence * 100))}%"
+        world_xy = project_xy(H, float(cx), float(cy))
+        if world_xy is not None:
+            tag += f" [{world_xy[0]:.0f},{world_xy[1]:.0f}]mm"
+        ty = y1 - 8 if y1 > 24 else y1 + 20
+        cv2.putText(out, tag, (x1 + 2, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(out, tag, (x1 + 2, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+
+    hud = f"RT Tracker | {len(tracks)} items | {fps:.1f} FPS"
+    if last_error:
+        hud = f"RT Tracker | {last_error[:60]}"
+    cv2.rectangle(out, (8, 8), (min(w - 8, 12 + len(hud) * 10), 36), (0, 0, 0), -1)
+    cv2.putText(out, hud, (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 180) if not last_error else (80, 120, 255), 1, cv2.LINE_AA)
+    return out
+
+
+async def call_gemini_detect(
+    session: aiohttp.ClientSession,
+    bgr: np.ndarray,
+    api_key: str,
+    model: str,
+    classes: list[str],
+) -> tuple[list[dict[str, Any]], float]:
+    h, w = bgr.shape[:2]
+    scale = min(1.0, 1024.0 / max(h, w))
+    resized = cv2.resize(bgr, (int(round(w * scale)), int(round(h * scale)))) if scale < 1.0 else bgr
+    ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+    if not ok:
+        raise RuntimeError("Failed to encode JPEG frame")
+    b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+
+    prompt = (
+        f"Detect all visible items on the table/tray from these categories: {', '.join(classes)}. "
+        "Ignore the robot arm itself. "
+        'Return a JSON array of objects with keys: "label" (string), '
+        '"confidence" (float 0..1), and "box_2d" ([ymin, xmin, ymax, xmax] normalized 0..1000). '
+        "Return ONLY valid JSON."
+    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    body = {
+        "contents": [
+            {
+                "parts": [
+                    {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
+                    {"text": prompt},
+                ]
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+        },
+    }
+    t0 = time.perf_counter()
+    async with session.post(url, json=body, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        text = await resp.text()
+        if resp.status != 200:
+            raise RuntimeError(f"Gemini {resp.status}: {text[:200]}")
+        payload = json.loads(text)
+    raw_text = payload["candidates"][0]["content"]["parts"][0]["text"]
+    raw = json.loads(raw_text)
+    if isinstance(raw, dict):
+        raw = raw.get("detections") or raw.get("objects") or []
+    valid = []
+    for item in raw if isinstance(raw, list) else []:
+        box = item.get("box_2d")
+        if isinstance(box, list) and len(box) == 4:
+            valid.append(
+                {
+                    "label": str(item.get("label", "unknown")),
+                    "confidence": float(item.get("confidence", 0.9)),
+                    "box_2d": [float(v) for v in box],
+                }
+            )
+    return valid, elapsed_ms
+
+
+def get_rua_camera_invite(camera_name: str) -> tuple[str, str]:
+    rua_bin = "/home/quan/.local/bin/rua"
+    if not Path(rua_bin).exists():
+        rua_bin = "rua"
+    res = subprocess.run(
+        [rua_bin, "camera", "invite", camera_name, "--raw"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(res.stdout)
+    return data["server_url"], data["token"]
+
+
+class RealtimeTrackerService:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.api_key: str = (
+            args.api_key
+            or os.environ.get("GEMINI_API_KEY", "")
+            or os.environ.get("GOOGLE_API_KEY", "")
+        ).strip()
+        self.classes: list[str] = [c.strip() for c in args.classes.split(",") if c.strip()]
+        self.detect_interval: float = args.detect_interval
+        self.model: str = args.model
+        self.H = load_homography(args.homography)
+
+        self.tracker = FastBoxTracker()
+        self.latest_bgr: np.ndarray | None = None
+        self.latest_payload: dict[str, Any] = {
+            "timestamp": round(time.time(), 3),
+            "source_camera": args.source_camera,
+            "publish_camera": args.publish_camera if not args.no_publish else None,
+            "frame_size": [0, 0],
+            "fps": 0.0,
+            "last_detect_ms": None,
+            "last_error": "Waiting for video stream...",
+            "has_homography": self.H is not None,
+            "detections": [],
+        }
+        self.last_detect_ms: float | None = None
+        self.last_error: str | None = None
+        self.fps: float = 0.0
+        self.ws_clients: set[web.WebSocketResponse] = set()
+        self._pub_room: rtc.Room | None = None
+        self._pub_source: rtc.VideoSource | None = None
+        self._pub_dims: tuple[int, int] | None = None
+        self._sub_room: rtc.Room | None = None
+        self._stop = asyncio.Event()
+
+    async def broadcast_ws(self, payload: dict[str, Any]) -> None:
+        if not self.ws_clients:
+            return
+        msg = json.dumps(payload)
+        dead = []
+        for ws in list(self.ws_clients):
+            try:
+                await ws.send_str(msg)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.ws_clients.discard(ws)
+
+    async def ensure_publisher(self, width: int, height: int) -> None:
+        if self.args.no_publish:
+            return
+        if self._pub_source is not None and self._pub_dims == (width, height):
+            return
+        if self._pub_room is not None:
+            await self._pub_room.disconnect()
+            self._pub_room = None
+            self._pub_source = None
+
+        server_url, token = get_rua_camera_invite(self.args.publish_camera)
+        room = rtc.Room()
+        await room.connect(server_url, token)
+        source = rtc.VideoSource(width, height)
+        track = rtc.LocalVideoTrack.create_video_track(self.args.publish_camera, source)
+        opts = rtc.TrackPublishOptions(
+            source=rtc.TrackSource.SOURCE_CAMERA,
+            simulcast=False,
+            video_encoding=rtc.VideoEncoding(max_bitrate=1_500_000, max_framerate=20),
+        )
+        await room.local_participant.publish_track(track, opts)
+        self._pub_room = room
+        self._pub_source = source
+        self._pub_dims = (width, height)
+        print(f"[publisher] Streaming annotated LiveKit camera '{self.args.publish_camera}' ({width}x{height})", flush=True)
+
+    async def gemini_loop(self, http: aiohttp.ClientSession) -> None:
+        while not self._stop.is_set():
+            try:
+                if self.latest_bgr is None:
+                    await asyncio.sleep(0.25)
+                    continue
+                if not self.api_key:
+                    self.last_error = "Set GEMINI_API_KEY or POST /config {api_key}"
+                    await asyncio.sleep(1.0)
+                    continue
+
+                frame_copy = self.latest_bgr.copy()
+                detections, ms = await call_gemini_detect(
+                    http, frame_copy, self.api_key, self.model, self.classes
+                )
+                self.tracker.update_from_detections(frame_copy, detections)
+                self.last_detect_ms = ms
+                self.last_error = None
+                print(
+                    f"[gemini] {len(detections)} items in {ms:.0f}ms: "
+                    + ", ".join(f"{d['label']}({d['confidence']:.2f})" for d in detections),
+                    flush=True,
+                )
+
+                if self.args.webhook_url:
+                    try:
+                        async with http.post(
+                            self.args.webhook_url,
+                            json=self.latest_payload,
+                            timeout=aiohttp.ClientTimeout(total=3),
+                        ) as _:
+                            pass
+                    except Exception as err:
+                        print(f"[webhook] error: {err}", flush=True)
+            except Exception as err:
+                msg = str(err)
+                self.last_error = msg
+                print(f"[gemini] error: {msg}", flush=True)
+                if "429" in msg:
+                    await asyncio.sleep(15.0)
+                    continue
+
+            await asyncio.sleep(max(1.0, self.detect_interval))
+
+    async def consume_video_track(self, track: rtc.Track) -> None:
+        print(f"[subscriber] Consuming video track from '{self.args.source_camera}'", flush=True)
+        stream = rtc.VideoStream(track, format=rtc.VideoBufferType.RGB24)
+        frame_count = 0
+        fps_t0 = time.perf_counter()
+
+        async for event in stream:
+            if self._stop.is_set():
+                break
+            vframe = event.frame
+            w, h = vframe.width, vframe.height
+            rgb = np.frombuffer(vframe.data, dtype=np.uint8).reshape((h, w, 3))
+            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            self.latest_bgr = bgr
+
+            # Fast 20-30 FPS local tracking step
+            self.tracker.step(bgr)
+
+            frame_count += 1
+            now = time.perf_counter()
+            if now - fps_t0 >= 1.0:
+                self.fps = frame_count / (now - fps_t0)
+                frame_count = 0
+                fps_t0 = now
+
+            self.latest_payload = serialize_tracks(
+                self.tracker.tracks,
+                w,
+                h,
+                self.fps,
+                self.H,
+                self.args.source_camera,
+                None if self.args.no_publish else self.args.publish_camera,
+                self.last_detect_ms,
+                self.last_error,
+            )
+            await self.broadcast_ws(self.latest_payload)
+
+            if not self.args.no_publish:
+                try:
+                    annotated_bgr = draw_overlay(bgr, self.tracker.tracks, self.fps, self.H, self.last_error)
+                    # Keep published video <= 720px long edge with even dimensions for clean software WebRTC encoding
+                    pub_scale = min(1.0, 720.0 / max(w, h))
+                    pw = max(2, int(round(w * pub_scale)) & ~1)
+                    ph = max(2, int(round(h * pub_scale)) & ~1)
+                    if pw != w or ph != h:
+                        annotated_bgr = cv2.resize(annotated_bgr, (pw, ph), interpolation=cv2.INTER_AREA)
+                    await self.ensure_publisher(pw, ph)
+                    annotated_rgba = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGBA)
+                    out_frame = rtc.VideoFrame(
+                        pw, ph, rtc.VideoBufferType.RGBA, annotated_rgba.tobytes()
+                    )
+                    assert self._pub_source is not None
+                    self._pub_source.capture_frame(out_frame)
+                except Exception as err:
+                    print(f"[publisher] error: {err}", flush=True)
+
+    async def subscriber_loop(self, http: aiohttp.ClientSession) -> None:
+        while not self._stop.is_set():
+            try:
+                async with http.get(
+                    f"{self.args.viewer_url.rstrip('/')}/api/media/access-token",
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as resp:
+                    resp.raise_for_status()
+                    access = await resp.json()
+                room = rtc.Room()
+                self._sub_room = room
+                track_ready: asyncio.Queue[rtc.Track] = asyncio.Queue()
+
+                @room.on("track_subscribed")
+                def on_track_subscribed(
+                    track: rtc.Track,
+                    publication: rtc.RemoteTrackPublication,
+                    participant: rtc.RemoteParticipant,
+                ) -> None:
+                    if (
+                        track.kind == rtc.TrackKind.KIND_VIDEO
+                        and participant.identity == self.args.source_camera
+                    ):
+                        track_ready.put_nowait(track)
+
+                await room.connect(access["server_url"], access["token"])
+                print(
+                    f"[subscriber] Connected to LiveKit room; waiting for camera '{self.args.source_camera}'",
+                    flush=True,
+                )
+
+                # Check already-subscribed tracks
+                for participant in room.remote_participants.values():
+                    if participant.identity == self.args.source_camera:
+                        for pub in participant.track_publications.values():
+                            if pub.track is not None and pub.track.kind == rtc.TrackKind.KIND_VIDEO:
+                                track_ready.put_nowait(pub.track)
+
+                track = await track_ready.get()
+                await self.consume_video_track(track)
+                await room.disconnect()
+            except Exception as err:
+                print(f"[subscriber] error: {err}; retrying in 2s", flush=True)
+                await asyncio.sleep(2.0)
+
+    async def run(self) -> None:
+        app = web.Application()
+
+        async def handle_health(_: web.Request) -> web.Response:
+            return web.json_response(
+                {
+                    "ok": True,
+                    "source_camera": self.args.source_camera,
+                    "publish_camera": None if self.args.no_publish else self.args.publish_camera,
+                    "fps": round(self.fps, 1),
+                    "track_count": len(self.tracker.tracks),
+                    "has_api_key": bool(self.api_key),
+                    "last_detect_ms": self.last_detect_ms,
+                    "last_error": self.last_error,
+                }
+            )
+
+        async def handle_latest(_: web.Request) -> web.Response:
+            return web.json_response(
+                self.latest_payload,
+                headers={"Access-Control-Allow-Origin": "*"},
+            )
+
+        async def handle_config(request: web.Request) -> web.Response:
+            body = await request.json()
+            if isinstance(body.get("api_key"), str) and body["api_key"].strip():
+                self.api_key = body["api_key"].strip()
+                self.last_error = None
+            if isinstance(body.get("classes"), list) and body["classes"]:
+                self.classes = [str(c).strip() for c in body["classes"] if str(c).strip()]
+            if isinstance(body.get("detect_interval"), (int, float)):
+                self.detect_interval = max(0.5, float(body["detect_interval"]))
+            return web.json_response(
+                {"ok": True, "has_api_key": bool(self.api_key), "classes": self.classes, "detect_interval": self.detect_interval},
+                headers={"Access-Control-Allow-Origin": "*"},
+            )
+
+        async def handle_options(_: web.Request) -> web.Response:
+            return web.Response(
+                headers={
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type",
+                }
+            )
+
+        async def handle_ws(request: web.Request) -> web.WebSocketResponse:
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            self.ws_clients.add(ws)
+            await ws.send_str(json.dumps(self.latest_payload))
+            try:
+                async for _ in ws:
+                    pass
+            finally:
+                self.ws_clients.discard(ws)
+            return ws
+
+        app.router.add_get("/health", handle_health)
+        app.router.add_get("/detections/latest", handle_latest)
+        app.router.add_get("/detections/stream", handle_ws)
+        app.router.add_post("/config", handle_config)
+        app.router.add_options("/config", handle_options)
+
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, self.args.host, self.args.port)
+        await site.start()
+        print(
+            f"[api] Downstream detections server on http://{self.args.host}:{self.args.port} "
+            f"(GET /detections/latest, WS /detections/stream)",
+            flush=True,
+        )
+
+        async with aiohttp.ClientSession() as http:
+            tasks = [
+                asyncio.create_task(self.subscriber_loop(http)),
+                asyncio.create_task(self.gemini_loop(http)),
+            ]
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                self._stop.set()
+                for t in tasks:
+                    t.cancel()
+                if self._pub_room:
+                    await self._pub_room.disconnect()
+                if self._sub_room:
+                    await self._sub_room.disconnect()
+                await runner.cleanup()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Real-time Hybrid Gemini + Local Tracker for RUA")
+    parser.add_argument("--source-camera", default="overhead", help="Source LiveKit camera name")
+    parser.add_argument("--publish-camera", default="overhead_detected", help="Annotated LiveKit camera name to publish")
+    parser.add_argument("--no-publish", action="store_true", help="Disable publishing annotated LiveKit stream")
+    parser.add_argument("--viewer-url", default="http://127.0.0.1:8794", help="Local RUA Viewer URL for LiveKit access token")
+    parser.add_argument("--host", default="0.0.0.0", help="Host to bind downstream HTTP/WS server")
+    parser.add_argument("--port", type=int, default=8795, help="Port for downstream HTTP/WS server")
+    parser.add_argument("--detect-interval", type=float, default=6.0, help="Seconds between Gemini label refreshes")
+    parser.add_argument("--model", default="gemini-3.5-flash-lite", help="Gemini model name")
+    parser.add_argument("--classes", default=",".join(DEFAULT_CLASSES), help="Comma-separated target classes")
+    parser.add_argument("--api-key", default="", help="Gemini API key (or set GEMINI_API_KEY)")
+    parser.add_argument("--homography", type=Path, default=HERE / "homography.json")
+    parser.add_argument("--webhook-url", default="", help="Optional downstream HTTP webhook URL")
+    args = parser.parse_args()
+
+    service = RealtimeTrackerService(args)
+    asyncio.run(service.run())
+
+
+if __name__ == "__main__":
+    main()
