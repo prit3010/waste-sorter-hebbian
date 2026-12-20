@@ -216,17 +216,30 @@ class FastBoxTracker:
         return self.tracks
 
 
-def load_homography(path: Path | None) -> np.ndarray | None:
+def load_homography(path: Path | None) -> tuple[np.ndarray | None, tuple[int, int] | None]:
     if path is None or not path.exists():
-        return None
+        return None, None
     data = json.loads(path.read_text())
-    return np.array(data["H"], dtype=np.float64)
+    H = np.array(data["H"], dtype=np.float64)
+    fs = data.get("frame_size")
+    calib_size = (int(fs[0]), int(fs[1])) if isinstance(fs, list) and len(fs) == 2 else None
+    return H, calib_size
 
 
-def project_xy(H: np.ndarray | None, cx: float, cy: float) -> list[float] | None:
+def project_xy(
+    H: np.ndarray | None,
+    cx: float,
+    cy: float,
+    frame_size: tuple[int, int] | None = None,
+    calib_size: tuple[int, int] | None = None,
+) -> list[float] | None:
     if H is None:
         return None
-    pt = np.array([[[cx, cy]]], dtype=np.float64)
+    u, v = float(cx), float(cy)
+    if frame_size and calib_size and frame_size[0] > 0 and frame_size[1] > 0:
+        u = u * (calib_size[0] / frame_size[0])
+        v = v * (calib_size[1] / frame_size[1])
+    pt = np.array([[[u, v]]], dtype=np.float64)
     world = cv2.perspectiveTransform(pt, H)[0][0]
     return [round(float(world[0]), 1), round(float(world[1]), 1)]
 
@@ -241,6 +254,7 @@ def serialize_tracks(
     publish_camera: str | None,
     last_detect_ms: float | None,
     last_error: str | None,
+    calib_size: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     items = []
     for tr in tracks:
@@ -258,7 +272,7 @@ def serialize_tracks(
             "bbox_px": [x1, y1, x2, y2],
             "center_px": [cx, cy],
         }
-        world_xy = project_xy(H, cx, cy)
+        world_xy = project_xy(H, cx, cy, (width, height), calib_size)
         if world_xy is not None:
             entry["world_xy_mm"] = world_xy
         items.append(entry)
@@ -355,6 +369,7 @@ def draw_overlay(
     last_error: str | None,
     roi: list[list[float]] | None = None,
     zones: dict[str, list[list[float]]] | None = None,
+    calib_size: tuple[int, int] | None = None,
 ) -> np.ndarray:
     out = bgr.copy()
     h, w = out.shape[:2]
@@ -394,7 +409,7 @@ def draw_overlay(
         cv2.circle(out, (cx, cy), 4, color, -1)
 
         tag = f"#{tr.id} {tr.label} {int(round(tr.confidence * 100))}%"
-        world_xy = project_xy(H, float(cx), float(cy))
+        world_xy = project_xy(H, float(cx), float(cy), (w, h), calib_size)
         if world_xy is not None:
             tag += f" [{world_xy[0]:.0f},{world_xy[1]:.0f}]mm"
         ty = y1 - 8 if y1 > 24 else y1 + 20
@@ -803,7 +818,7 @@ class RealtimeTrackerService:
         self.model: str = args.model
         self.openai_model: str = args.openai_model
         self.local_detector = LocalYoloeDetector(model_path=args.yoloe_model)
-        self.H = load_homography(args.homography)
+        self.H, self.calib_size = load_homography(args.homography)
         self.roi_file: Path = HERE / "roi.json"
         self.zones: dict[str, list[list[float]]] = self._load_zones()
         self.roi: list[list[float]] | None = self.zones.get("tray")
@@ -1085,6 +1100,7 @@ class RealtimeTrackerService:
                     None if self.args.no_publish else self.args.publish_camera,
                     self.last_detect_ms,
                     self.last_error,
+                    self.calib_size,
                 )
                 self.latest_payload["zones"] = {
                     zname: {
@@ -1096,6 +1112,8 @@ class RealtimeTrackerService:
                                     self.H,
                                     (sum(p[0] for p in zpoly) / 4000.0) * w,
                                     (sum(p[1] for p in zpoly) / 4000.0) * h,
+                                    (w, h),
+                                    self.calib_size,
                                 )
                             }
                             if self.H is not None
@@ -1109,7 +1127,7 @@ class RealtimeTrackerService:
                 if not self.args.no_publish:
                     try:
                         annotated_bgr = draw_overlay(
-                            bgr, self.tracker.tracks, self.fps, self.H, self.last_error, self.roi, self.zones
+                            bgr, self.tracker.tracks, self.fps, self.H, self.last_error, self.roi, self.zones, self.calib_size
                         )
                         pw = max(2, w & ~1)
                         ph = max(2, h & ~1)
@@ -1305,7 +1323,7 @@ class RealtimeTrackerService:
 
         async def handle_restart(_: web.Request) -> web.Response:
             print("[api] Manual restart requested; reloading homography & reconnecting...", flush=True)
-            self.H = load_homography(self.args.homography)
+            self.H, self.calib_size = load_homography(self.args.homography)
             self.tracker.tracks = []
             self.last_error = None
             self._restart_requested.set()
