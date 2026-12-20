@@ -439,7 +439,10 @@ class RealtimeTrackerService:
         self._pub_room: rtc.Room | None = None
         self._pub_source: rtc.VideoSource | None = None
         self._pub_dims: tuple[int, int] | None = None
+        self._pub_connected_at: float = 0.0
+        self._pub_disconnected: bool = False
         self._sub_room: rtc.Room | None = None
+        self._restart_requested = asyncio.Event()
         self._stop = asyncio.Event()
 
     async def broadcast_ws(self, payload: dict[str, Any]) -> None:
@@ -455,18 +458,38 @@ class RealtimeTrackerService:
         for ws in dead:
             self.ws_clients.discard(ws)
 
+    async def _reset_publisher(self) -> None:
+        if self._pub_room is not None:
+            try:
+                await self._pub_room.disconnect()
+            except Exception:
+                pass
+        self._pub_room = None
+        self._pub_source = None
+        self._pub_dims = None
+        self._pub_disconnected = False
+
     async def ensure_publisher(self, width: int, height: int) -> None:
         if self.args.no_publish:
             return
-        if self._pub_source is not None and self._pub_dims == (width, height):
+        token_expired = (time.time() - self._pub_connected_at) > 45 * 60
+        if (
+            self._pub_source is not None
+            and self._pub_dims == (width, height)
+            and not self._pub_disconnected
+            and not token_expired
+        ):
             return
-        if self._pub_room is not None:
-            await self._pub_room.disconnect()
-            self._pub_room = None
-            self._pub_source = None
+        await self._reset_publisher()
 
         server_url, token = get_rua_camera_invite(self.args.publish_camera)
         room = rtc.Room()
+
+        @room.on("disconnected")
+        def _on_pub_disconnected(_reason: Any = None) -> None:
+            print("[publisher] Disconnected from LiveKit; will auto-reconnect", flush=True)
+            self._pub_disconnected = True
+
         await room.connect(server_url, token)
         source = rtc.VideoSource(width, height)
         track = rtc.LocalVideoTrack.create_video_track(self.args.publish_camera, source)
@@ -479,6 +502,8 @@ class RealtimeTrackerService:
         self._pub_room = room
         self._pub_source = source
         self._pub_dims = (width, height)
+        self._pub_connected_at = time.time()
+        self._pub_disconnected = False
         print(f"[publisher] Streaming annotated LiveKit camera '{self.args.publish_camera}' ({width}x{height})", flush=True)
 
     async def gemini_loop(self, http: aiohttp.ClientSession) -> None:
@@ -525,65 +550,77 @@ class RealtimeTrackerService:
 
             await asyncio.sleep(max(1.0, self.detect_interval))
 
-    async def consume_video_track(self, track: rtc.Track) -> None:
+    async def consume_video_track(self, track: rtc.Track, disconnected: asyncio.Event) -> None:
         print(f"[subscriber] Consuming video track from '{self.args.source_camera}'", flush=True)
         stream = rtc.VideoStream(track, format=rtc.VideoBufferType.RGB24)
+        aiter = stream.__aiter__()
         frame_count = 0
         fps_t0 = time.perf_counter()
 
-        async for event in stream:
-            if self._stop.is_set():
-                break
-            vframe = event.frame
-            w, h = vframe.width, vframe.height
-            rgb = np.frombuffer(vframe.data, dtype=np.uint8).reshape((h, w, 3))
-            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-            self.latest_bgr = bgr
-
-            # Fast 20-30 FPS local tracking step
-            self.tracker.step(bgr)
-
-            frame_count += 1
-            now = time.perf_counter()
-            if now - fps_t0 >= 1.0:
-                self.fps = frame_count / (now - fps_t0)
-                frame_count = 0
-                fps_t0 = now
-
-            self.latest_payload = serialize_tracks(
-                self.tracker.tracks,
-                w,
-                h,
-                self.fps,
-                self.H,
-                self.args.source_camera,
-                None if self.args.no_publish else self.args.publish_camera,
-                self.last_detect_ms,
-                self.last_error,
-            )
-            await self.broadcast_ws(self.latest_payload)
-
-            if not self.args.no_publish:
+        try:
+            while not self._stop.is_set() and not disconnected.is_set() and not self._restart_requested.is_set():
                 try:
-                    annotated_bgr = draw_overlay(bgr, self.tracker.tracks, self.fps, self.H, self.last_error)
-                    # Keep published video <= 720px long edge with even dimensions for clean software WebRTC encoding
-                    pub_scale = min(1.0, 720.0 / max(w, h))
-                    pw = max(2, int(round(w * pub_scale)) & ~1)
-                    ph = max(2, int(round(h * pub_scale)) & ~1)
-                    if pw != w or ph != h:
-                        annotated_bgr = cv2.resize(annotated_bgr, (pw, ph), interpolation=cv2.INTER_AREA)
-                    await self.ensure_publisher(pw, ph)
-                    annotated_rgba = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGBA)
-                    out_frame = rtc.VideoFrame(
-                        pw, ph, rtc.VideoBufferType.RGBA, annotated_rgba.tobytes()
-                    )
-                    assert self._pub_source is not None
-                    self._pub_source.capture_frame(out_frame)
-                except Exception as err:
-                    print(f"[publisher] error: {err}", flush=True)
+                    event = await asyncio.wait_for(aiter.__anext__(), timeout=8.0)
+                except asyncio.TimeoutError:
+                    print(f"[subscriber] No frames from '{self.args.source_camera}' for 8s; reconnecting...", flush=True)
+                    break
+                except StopAsyncIteration:
+                    break
+                vframe = event.frame
+                w, h = vframe.width, vframe.height
+                rgb = np.frombuffer(vframe.data, dtype=np.uint8).reshape((h, w, 3))
+                bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                self.latest_bgr = bgr
+
+                # Fast 20-30 FPS local tracking step
+                self.tracker.step(bgr)
+
+                frame_count += 1
+                now = time.perf_counter()
+                if now - fps_t0 >= 1.0:
+                    self.fps = frame_count / (now - fps_t0)
+                    frame_count = 0
+                    fps_t0 = now
+
+                self.latest_payload = serialize_tracks(
+                    self.tracker.tracks,
+                    w,
+                    h,
+                    self.fps,
+                    self.H,
+                    self.args.source_camera,
+                    None if self.args.no_publish else self.args.publish_camera,
+                    self.last_detect_ms,
+                    self.last_error,
+                )
+                await self.broadcast_ws(self.latest_payload)
+
+                if not self.args.no_publish:
+                    try:
+                        annotated_bgr = draw_overlay(bgr, self.tracker.tracks, self.fps, self.H, self.last_error)
+                        # Keep published video <= 720px long edge with even dimensions for clean software WebRTC encoding
+                        pub_scale = min(1.0, 720.0 / max(w, h))
+                        pw = max(2, int(round(w * pub_scale)) & ~1)
+                        ph = max(2, int(round(h * pub_scale)) & ~1)
+                        if pw != w or ph != h:
+                            annotated_bgr = cv2.resize(annotated_bgr, (pw, ph), interpolation=cv2.INTER_AREA)
+                        await self.ensure_publisher(pw, ph)
+                        annotated_rgba = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGBA)
+                        out_frame = rtc.VideoFrame(
+                            pw, ph, rtc.VideoBufferType.RGBA, annotated_rgba.tobytes()
+                        )
+                        assert self._pub_source is not None
+                        self._pub_source.capture_frame(out_frame)
+                    except Exception as err:
+                        print(f"[publisher] error: {err}", flush=True)
+                        self._pub_disconnected = True
+        finally:
+            await stream.aclose()
 
     async def subscriber_loop(self, http: aiohttp.ClientSession) -> None:
         while not self._stop.is_set():
+            self._restart_requested.clear()
+            room: rtc.Room | None = None
             try:
                 async with http.get(
                     f"{self.args.viewer_url.rstrip('/')}/api/media/access-token",
@@ -594,6 +631,7 @@ class RealtimeTrackerService:
                 room = rtc.Room()
                 self._sub_room = room
                 track_ready: asyncio.Queue[rtc.Track] = asyncio.Queue()
+                disconnected = asyncio.Event()
 
                 @room.on("track_subscribed")
                 def on_track_subscribed(
@@ -606,6 +644,21 @@ class RealtimeTrackerService:
                         and participant.identity == self.args.source_camera
                     ):
                         track_ready.put_nowait(track)
+
+                @room.on("track_unsubscribed")
+                def on_track_unsubscribed(
+                    track: rtc.Track,
+                    publication: rtc.RemoteTrackPublication,
+                    participant: rtc.RemoteParticipant,
+                ) -> None:
+                    if participant.identity == self.args.source_camera:
+                        print(f"[subscriber] Camera '{self.args.source_camera}' unsubscribed; reconnecting...", flush=True)
+                        disconnected.set()
+
+                @room.on("disconnected")
+                def on_disconnected(_reason: Any = None) -> None:
+                    print("[subscriber] Disconnected from LiveKit; reconnecting...", flush=True)
+                    disconnected.set()
 
                 await room.connect(access["server_url"], access["token"])
                 print(
@@ -620,12 +673,29 @@ class RealtimeTrackerService:
                             if pub.track is not None and pub.track.kind == rtc.TrackKind.KIND_VIDEO:
                                 track_ready.put_nowait(pub.track)
 
-                track = await track_ready.get()
-                await self.consume_video_track(track)
-                await room.disconnect()
+                while not self._stop.is_set() and not disconnected.is_set() and not self._restart_requested.is_set():
+                    try:
+                        track = await asyncio.wait_for(track_ready.get(), timeout=5.0)
+                        break
+                    except asyncio.TimeoutError:
+                        continue
+                else:
+                    track = None
+
+                if track is not None:
+                    await self.consume_video_track(track, disconnected)
             except Exception as err:
                 print(f"[subscriber] error: {err}; retrying in 2s", flush=True)
-                await asyncio.sleep(2.0)
+            finally:
+                self.fps = 0.0
+                if room is not None:
+                    try:
+                        await room.disconnect()
+                    except Exception:
+                        pass
+                await self._reset_publisher()
+                if not self._stop.is_set():
+                    await asyncio.sleep(1.5)
 
     async def run(self) -> None:
         app = web.Application()
@@ -685,11 +755,23 @@ class RealtimeTrackerService:
                 self.ws_clients.discard(ws)
             return ws
 
+        async def handle_restart(_: web.Request) -> web.Response:
+            print("[api] Manual restart requested; reconnecting subscriber & publisher...", flush=True)
+            self.tracker.tracks = []
+            self.last_error = None
+            self._restart_requested.set()
+            return web.json_response(
+                {"ok": True, "restarting": True, "has_api_key": bool(self.api_key)},
+                headers={"Access-Control-Allow-Origin": "*"},
+            )
+
         app.router.add_get("/health", handle_health)
         app.router.add_get("/detections/latest", handle_latest)
         app.router.add_get("/detections/stream", handle_ws)
         app.router.add_post("/config", handle_config)
         app.router.add_options("/config", handle_options)
+        app.router.add_post("/restart", handle_restart)
+        app.router.add_options("/restart", handle_options)
 
         runner = web.AppRunner(app)
         await runner.setup()
