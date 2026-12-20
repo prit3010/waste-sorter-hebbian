@@ -1,0 +1,1199 @@
+diff --git a/examples/typescript/agent/src/loop.ts b/examples/typescript/agent/src/loop.ts
+index 47cd948..d8957e0 100644
+--- a/examples/typescript/agent/src/loop.ts
++++ b/examples/typescript/agent/src/loop.ts
+@@ -23,6 +23,7 @@ import {
+   type RevisedObservation,
+   reuseBatchObservation,
+ } from "./observation.js";
++import { PREPARE, preparePickup, prepareTool } from "./prepare-pickup.js";
+ import { isProviderError } from "./providers/errors.js";
+ import { startConversation } from "./providers/index.js";
+ import {
+@@ -37,12 +38,19 @@ import {
+   type ReasoningEffort,
+   type TokenUsage,
+ } from "./providers/types.js";
++import {
++  MOVE_TAUGHT,
++  type TaughtRoute,
++  taughtJob,
++  taughtTool,
++} from "./taught-poses.js";
+ import type { FinishInput } from "./tools.js";
+ import { AGENT_TOOLS, systemPrompt, TaskProgress } from "./tools.js";
+ import { KIND_ATTRIBUTE, markSpanError, withServerTrace } from "./tracing.js";
+ import { estimateModelCost, RunUsage, type UsageSnapshot } from "./usage.js";
+ 
+ export interface LoopConfig {
++  taughtRoute?: TaughtRoute;
+   arm?: string;
+   arms?: readonly string[];
+   task: string;
+@@ -312,16 +320,22 @@ async function runLoop(
+   const settings: ConversationSettings = {
+     tracerProvider: environment.tracerProvider,
+     model: config.model,
+-    systemPrompt: systemPrompt(
+-      JSON.stringify(await robot.context()),
+-      config.task,
+-    ),
++    systemPrompt:
++      systemPrompt(JSON.stringify(await robot.context()), config.task) +
++      (config.taughtRoute?.home
++        ? "\nPrepare for Pickup is required before motion. Call prepare_for_pickup alone using the initial images. If fingertips or clearance are uncertain, stop and explain. After a preparation move, verify both fingertips and the target again with prepare_for_pickup ready before approach."
++        : "") +
++      (config.taughtRoute
++        ? `\nFor this sorting run, use move_to_taught_pose for the final approach to ${config.taughtRoute.destination} once the object is verified in the jaws and the route is clear. Check the actual bin before releasing. Stop if the saved pose conflicts with the scene.`
++        : ""),
+     tools: [
+       ...robot.tools.map((tool) => ({
+         name: tool.name,
+         description: tool.description,
+         parametersSchema: tool.parameters as Record<string, unknown>,
+       })),
++      ...(config.taughtRoute ? [taughtTool(config.taughtRoute)] : []),
++      ...(config.taughtRoute?.home ? [prepareTool(config.taughtRoute)] : []),
+       ...AGENT_TOOLS,
+     ],
+     firstObservation,
+@@ -482,6 +496,8 @@ async function runTurns(
+   const { connection, withSpan } = environment;
+   const { arms } = config;
+   let lastObservation = firstObservation;
++  let prepared = !config.taughtRoute?.home;
++  let movedHome = false;
+   while (true) {
+     throwIfInterrupted(signal);
+     const stateBeforeTurn = await connection.state();
+@@ -490,6 +506,10 @@ async function runTurns(
+     if (
+       armRevisionChangedSinceObservation(stateBeforeTurn, arms, lastObservation)
+     ) {
++      if (config.taughtRoute?.home)
++        return incompleteEnding(
++          "Arm interrupted. Recheck the scene and start a fresh sorting task.",
++        );
+       lastObservation = await observe(
+         environment,
+         "Observation after an interruption.",
+@@ -581,6 +601,10 @@ async function runTurns(
+         ),
+       );
+       await saveToolResults(environment, turnId, staleResults);
++      if (config.taughtRoute?.home)
++        return incompleteEnding(
++          "Arm interrupted. Recheck the scene and start a fresh sorting task.",
++        );
+       lastObservation = await observe(
+         environment,
+         "Observation after an interruption.",
+@@ -589,10 +613,99 @@ async function runTurns(
+       continue;
+     }
+     let outcome: Awaited<ReturnType<typeof runToolBatch>>;
++    let preparingHome = false;
+     try {
++      let calls = turn.toolCalls;
++      const preparation = calls.find((call) => call.name === PREPARE);
++      if (preparation) {
++        const route = config.taughtRoute;
++        if (
++          prepared ||
++          !route?.home ||
++          arms.length !== 1 ||
++          route.arm !== config.arm ||
++          calls.length !== 1
++        )
++          return incompleteEnding(
++            "Prepare for Pickup must run alone before motion on the selected arm.",
++          );
++        const result = await preparePickup(
++          route,
++          preparation,
++          stateAfterTurn,
++          lastObservation,
++          movedHome,
++          connection,
++          signal,
++        );
++        if (typeof result === "string" && result !== "ready") {
++          await saveToolResults(environment, turnId, [
++            createAgentToolResult(preparation, result, "error"),
++          ]);
++          return incompleteEnding(result);
++        }
++        if (result === "ready") {
++          const results = [
++            createAgentToolResult(
++              preparation,
++              "Ready for the verified tray approach.",
++              "success",
++            ),
++          ];
++          await saveToolResults(environment, turnId, results);
++          prepared = true;
++          conversation.addToolResults(results);
++          continue;
++        }
++        preparingHome = true;
++        calls = [result];
++      } else if (
++        !prepared &&
++        calls.some(
++          (call) =>
++            ![
++              "observe_robot",
++              "preview_pose",
++              "task_progress",
++              "finish",
++              "stop",
++            ].includes(call.name),
++        )
++      ) {
++        return incompleteEnding(
++          "Prepare for Pickup must verify the gripper and approach before motion.",
++        );
++      }
++      const taughtCall = calls.find((call) => call.name === MOVE_TAUGHT);
++      if (taughtCall) {
++        const route = config.taughtRoute;
++        if (
++          !route ||
++          route.arm !== config.arm ||
++          arms.length !== 1 ||
++          calls.length !== 1
++        )
++          return incompleteEnding(
++            "A taught move requires one matching arm and a separate turn.",
++          );
++        const job = await taughtJob(
++          route,
++          taughtCall,
++          connection,
++          lastObservation.revisions[config.arm],
++          signal,
++        );
++        if (typeof job === "string") {
++          await saveToolResults(environment, turnId, [
++            createAgentToolResult(taughtCall, job, "error"),
++          ]);
++          return incompleteEnding(job);
++        }
++        calls = [job];
++      }
+       outcome = await runToolBatch(
+         environment,
+-        turn.toolCalls,
++        calls,
+         lastObservation.revisions,
+         turnId,
+       );
+@@ -623,18 +736,36 @@ async function runTurns(
+           `Job motion outcome uncertain; loop stopped: ${result.jobOutcome.failure.detail}`,
+         );
+     }
++    if (preparingHome) {
++      const move = outcome.results[0];
++      if (
++        move?.jobOutcome?.kind !== "completed" ||
++        move.isError ||
++        move.interrupted
++      )
++        return incompleteEnding(
++          "Home move did not complete. Check arm position before retrying.",
++        );
++      movedHome = true;
++    }
+     if (outcome.kind === "finished") {
+       signal?.throwIfAborted();
+       return { incomplete: false, finish: outcome.finish };
+     }
+     const interrupted = outcome.results.some((result) => result.interrupted);
+-    if (outcome.kind === "observe_robot" || interrupted) {
++    if (interrupted && config.taughtRoute?.home)
++      return incompleteEnding(
++        "Arm interrupted. Recheck the scene and start a fresh sorting task.",
++      );
++    if (preparingHome || outcome.kind === "observe_robot" || interrupted) {
+       const { captured, results } = interrupted
+         ? { captured: undefined, results: outcome.results }
+         : reuseBatchObservation(outcome.results);
+       lastObservation = await observe(
+         environment,
+-        "Observation after the tools ran.",
++        preparingHome
++          ? "Home move completed. Recheck fingertips, target and path with prepare_for_pickup ready."
++          : "Observation after the tools ran.",
+         captured,
+       );
+       conversation.addToolResults(results, lastObservation.observation);
+diff --git a/examples/typescript/agent/src/tools.ts b/examples/typescript/agent/src/tools.ts
+index 93e6eb8..a846b6c 100644
+--- a/examples/typescript/agent/src/tools.ts
++++ b/examples/typescript/agent/src/tools.ts
+@@ -106,6 +106,12 @@ Choose the next useful action for the task. Preview answers a specific feasibili
+ question without moving the arm. The loop supplies arm state and available camera
+ images after action batches when the run continues. Observe can supply an additional
+ view or wait for a scene change.
++For a pickup, a gripper that stops short may have contacted the target or an
++obstruction. When clearance permits, make a short test lift and compare the
++images before and after it. Report a successful pickup when the target stays
++between the fingertips and visibly clears its support. If it stays behind,
++realign before retrying. If the view is ambiguous, seek a clearer view before
++closing again. Use unknown if you cannot verify the pickup.
+ For a limited move, pose_limited.advice, when present, describes the shortfall,
+ where the arm went, and a reachable alternative. A stopped_short move settled
+ outside tolerance. Its completion detail describes the remaining error, which
+@@ -127,7 +133,8 @@ export function systemPrompt(robotContext: string, task = ""): string {
+   return [
+     "Use the robot tools to carry out the task. You are operating in a supervised development workspace.",
+     AGENT_INSTRUCTIONS,
+-    readPrompt("system.md"),
++    // Generated single-item tasks carry their own route and grasp checks.
++    task.startsWith("Waste sorting — Camera:") ? null : readPrompt("system.md"),
+     preset ? readPrompt(`tasks/${preset}.md`) : null,
+     `Robot context: ${robotContext}`,
+   ]
+diff --git a/examples/typescript/agent/tests/loop.test.ts b/examples/typescript/agent/tests/loop.test.ts
+index 32db263..cde1863 100644
+--- a/examples/typescript/agent/tests/loop.test.ts
++++ b/examples/typescript/agent/tests/loop.test.ts
+@@ -824,3 +824,261 @@ test("a history-only observe returns its result without another live capture", a
+     server.requests.filter((request) => request.includes("/observations")),
+   ).toHaveLength(1);
+ });
++
++test("refused taught destination preview prevents job submission", async () => {
++  const outcome = await runLoop(
++    [
++      turn([
++        "move_to_taught_pose",
++        {
++          target: "A",
++          clearance_verified: true,
++          grasp_verified: true,
++          visual_evidence: "lifted_with_jaws",
++        },
++      ]),
++    ],
++    {
++      taughtRoute: {
++        robot: "test",
++        arm: "follower",
++        destination: "A",
++        drop: { position: [0.2, 0.12, 0.15], quaternion: [0, 1, 0, 0] },
++      },
++    },
++  );
++  expect(outcome.incomplete).toBe(true);
++  expect(outcome.result).toContain("no longer reachable");
++  expect(server.jobSubmissions.size).toBe(0);
++});
++
++test("a verified taught move submits one Cartesian step with the saved orientation and no release", async () => {
++  const drop = { position: [0.21, -0.12, 0.16], quaternion: [0, 1, 0, 0] };
++  server.robotName = "test";
++  server.armSampledAt = Date.now() / 1000;
++  server.previewAnswer = {
++    status: "projected",
++    projection: {
++      requested: null,
++      jaw_yaw_ranges: [],
++      calculation_milliseconds: 1,
++      outcome: {
++        kind: "projected",
++        within_tolerance: true,
++        pose: {
++          ...drop,
++          joints: [0, 0, 0, 0, 0],
++          orientation: { approach: [0, 0, -1], jaw_yaw_radians: 0 },
++          position_error_meters: 0,
++        },
++      },
++    },
++  };
++  const result = await runLoop(
++    [
++      turn([
++        "move_to_taught_pose",
++        {
++          target: "A",
++          clearance_verified: true,
++          grasp_verified: true,
++          visual_evidence: "lifted_with_jaws",
++        },
++      ]),
++      turn(["finish", { outcome: "succeeded", reason: "At A" }]),
++    ],
++    { taughtRoute: { robot: "test", arm: "follower", destination: "A", drop } },
++  );
++  expect(result.incomplete).toBe(false);
++  expect(server.jobSubmissions.size).toBe(1);
++  const submission = [...server.jobSubmissions.values()][0];
++  expect(submission).toMatchObject({
++    program: {
++      job: {
++        steps: [
++          {
++            arms: {
++              follower: {
++                goal: {
++                  kind: "pose",
++                  position: [0.21, -0.12, 0.16],
++                  orientation: { kind: "quaternion", quaternion: [0, 1, 0, 0] },
++                },
++              },
++            },
++          },
++        ],
++      },
++    },
++  });
++  expect(JSON.stringify(submission)).not.toMatch(/"gripper_opening":\d/);
++});
++
++const prepareArgs = {
++  action: "ready",
++  fingertips_visible: true,
++  jaws_empty: true,
++  path_clear: true,
++  target_visible_in_tray: true,
++};
++function prepareFixture() {
++  server.robotName = "test";
++  server.armSampledAt = Date.now() / 1000;
++  server.toolHeight = 0.12;
++  const home = { position: [0.21, -0.12, 0.24], quaternion: [0, 1, 0, 0] };
++  return {
++    taughtRoute: {
++      robot: "test",
++      arm: "follower",
++      destination: "TRASH" as const,
++      home,
++      drop: { ...home, position: [0.32, 0, 0.15] },
++    },
++  };
++}
++test.each([
++  ["UTENSILS", true, "uncertain"],
++  ["Home", false, "lifted_with_jaws"],
++  ["UTENSILS", true, "released_inside_bin"],
++] as const)(
++  "blocks %s with conflicting visual evidence %s %s",
++  async (target, held, evidence) => {
++    const drop = { position: [0.21, -0.12, 0.16], quaternion: [0, 1, 0, 0] };
++    prepareFixture();
++    const result = await runLoop(
++      [
++        turn(["prepare_for_pickup", prepareArgs]),
++        turn([
++          "move_to_taught_pose",
++          {
++            target,
++            clearance_verified: true,
++            grasp_verified: held,
++            visual_evidence: evidence,
++          },
++        ]),
++      ],
++      {
++        taughtRoute: {
++          robot: "test",
++          arm: "follower",
++          destination: "UTENSILS",
++          drop,
++          home: drop,
++        },
++      },
++    );
++    expect(result.incomplete).toBe(true);
++    expect(result.result).toContain("grasp status");
++    expect(server.jobSubmissions.size).toBe(0);
++  },
++);
++
++test.each([
++  [{ fingertips_visible: false }, "fingertips"],
++  [{ jaws_empty: false }, "empty jaws"],
++  [{ path_clear: false }, "clear path"],
++  [{ target_visible_in_tray: false }, "TRAY"],
++] as const)(
++  "preparation refuses missing evidence %j",
++  async (change, reason) => {
++    const result = await runLoop(
++      [turn(["prepare_for_pickup", { ...prepareArgs, ...change }])],
++      prepareFixture(),
++    );
++    expect(result.result).toContain(reason);
++    expect(server.jobSubmissions.size).toBe(0);
++  },
++);
++test("preparation rejects tabletop starts", async () => {
++  const fixture = prepareFixture();
++  server.toolHeight = -0.0006;
++  const result = await runLoop(
++    [turn(["prepare_for_pickup", { ...prepareArgs, action: "home" }])],
++    fixture,
++  );
++  expect(result.result).toContain("table");
++  expect(server.jobSubmissions.size).toBe(0);
++});
++test("cannot skip preparation with a raw job", async () => {
++  const result = await runLoop([turn(["run_job", {}])], prepareFixture());
++  expect(result.result).toContain("Prepare for Pickup");
++  expect(server.jobSubmissions.size).toBe(0);
++});
++test.each([true, false])(
++  "preparation checks the measured Home position after motion (arrived %s)",
++  async (arrived) => {
++    const fixture = prepareFixture();
++    server.previewAnswer = {
++      status: "projected",
++      projection: {
++        requested: null,
++        jaw_yaw_ranges: [],
++        calculation_milliseconds: 1,
++        outcome: {
++          kind: "projected",
++          within_tolerance: true,
++          pose: {
++            ...fixture.taughtRoute.home,
++            joints: [0, 0, 0, 0, 0],
++            orientation: { approach: [0, 0, -1], jaw_yaw_radians: 0 },
++            position_error_meters: 0,
++          },
++        },
++      },
++    };
++
++    const result = await runLoop(
++      [
++        turn([
++          "prepare_for_pickup",
++          { ...prepareArgs, action: "home", target_visible_in_tray: false },
++        ]),
++        (conversation) => {
++          if (arrived) {
++            server.toolHeight = 0.24;
++            server.emitState();
++          }
++          expect(conversation.received.at(-1)).toMatchObject({
++            observation: {
++              text: expect.stringContaining("Home move completed"),
++              cameras: { cam: expect.anything() },
++            },
++          });
++          return turn(["prepare_for_pickup", prepareArgs]);
++        },
++        turn(["finish", { outcome: "failed", reason: "Test complete" }]),
++      ],
++      fixture,
++    );
++    expect(result.incomplete).toBe(!arrived);
++    if (!arrived) expect(result.result).toContain("10 mm");
++    expect(server.jobSubmissions.size).toBe(1);
++    expect([...server.jobSubmissions.values()][0]).toMatchObject({
++      program: {
++        job: {
++          steps: [
++            {
++              arms: {
++                follower: {
++                  goal: { position: fixture.taughtRoute.home.position },
++                },
++              },
++            },
++          ],
++        },
++      },
++    });
++  },
++);
++
++test("stale arm telemetry blocks preparation", async () => {
++  const fixture = prepareFixture();
++  server.armSampledAt = 1;
++  const result = await runLoop(
++    [turn(["prepare_for_pickup", prepareArgs])],
++    fixture,
++  );
++  expect(result.result).toContain("fresh matching");
++  expect(server.jobSubmissions.size).toBe(0);
++});
+diff --git a/examples/typescript/agent/tests/server-harness.ts b/examples/typescript/agent/tests/server-harness.ts
+index 41258e4..56d8b11 100644
+--- a/examples/typescript/agent/tests/server-harness.ts
++++ b/examples/typescript/agent/tests/server-harness.ts
+@@ -52,10 +52,13 @@ export interface SentCommand {
+ }
+ 
+ export class ScriptedServer {
++  robotName: string | null = null;
++  previewAnswer?: import("hebbian-rua").PreviewAnswer;
+   armNames = ["follower"];
+   revision = 0;
+   armMode = "holding";
+   readonly armModes = new Map<string, string>();
++  toolHeight?: number;
+   armSampledAt: number | null = 1;
+   events: Record<string, unknown>[] = [];
+   spans: WireSpan[] = [];
+@@ -91,7 +94,7 @@ export class ScriptedServer {
+   }
+ 
+   private serverStateMessage() {
+-    return stateMessage(
++    const message = stateMessage(
+       this.armNames.map((arm) => ({
+         arm,
+         mode: this.armModes.get(arm) ?? this.armMode,
+@@ -100,6 +103,30 @@ export class ScriptedServer {
+         ...(this.lastCommandId ? { lastCommandId: this.lastCommandId } : {}),
+       })),
+     );
++    if (this.toolHeight !== undefined) {
++      const tool = {
++        position: [0.21, -0.12, this.toolHeight],
++        quaternion: [0, 1, 0, 0],
++        model_points: [],
++        orientation: {
++          approach: [0, 0, -1],
++          jaw_yaw_radians: 0,
++          jaw_yaw_reference: "world_x",
++          goal: null,
++          radians_from_down: 0,
++        },
++      };
++      return {
++        ...message,
++        state: {
++          ...message.state,
++          robot: this.robotName,
++          surface_guard: { surface_height_meters: 0, leeway_meters: 0.01 },
++          arms: message.state.arms.map((arm) => ({ ...arm, tool })),
++        },
++      };
++    }
++    return { ...message, state: { ...message.state, robot: this.robotName } };
+   }
+ 
+   emitState(): void {
+@@ -179,7 +206,7 @@ export class ScriptedServer {
+         results: poses.map((candidate) => ({
+           id: candidate.id,
+           label: null,
+-          answer: {
++          answer: this.previewAnswer ?? {
+             status: "refused",
+             reason: "unreachable",
+             detail: "No reachable pose",
+diff --git a/examples/typescript/viewer/server/src/main.ts b/examples/typescript/viewer/server/src/main.ts
+index aac26a9..d7d03a0 100644
+--- a/examples/typescript/viewer/server/src/main.ts
++++ b/examples/typescript/viewer/server/src/main.ts
+@@ -6,9 +6,13 @@ import { serveStatic } from "@hono/node-server/serve-static";
+ import { clientVersion } from "hebbian-rua";
+ import { type Context, Hono } from "hono";
+ import { proxy } from "hono/proxy";
++import { classifyWaste } from "../../../agent/src/classify-waste.js";
+ import { loadOptionalDotEnvFilePreservingEnvironmentBestEffort } from "../../../agent/src/dotenv.js";
+ import { API_KEY_VARIABLES } from "../../../agent/src/providers/types.js";
+-import { configuredProviders } from "../../../agent/src/run.js";
++import {
++  configuredApiKey,
++  configuredProviders,
++} from "../../../agent/src/run.js";
+ import {
+   createBearerTokenProvider,
+   staticBearerTokenProvider,
+@@ -111,6 +115,71 @@ app.get("/api/controller", forwardServerApi);
+ app.post("/api/controller/reconnect", forwardServerApi);
+ app.get("/api/media/status", forwardServerApi);
+ app.get("/api/media/local-cameras", forwardServerApi);
++app.post("/api/waste/classify/:camera", async (context) => {
++  const camera = context.req.param("camera");
++  if (!/^[a-z0-9_]{1,40}$/.test(camera))
++    return context.json({ detail: "Invalid camera name." }, 400);
++  const provider = context.req.query("provider");
++  if (provider !== "openai")
++    return context.json(
++      { detail: "Refresh the viewer to use OpenAI detection." },
++      400,
++    );
++  const key =
++    configuredApiKey(provider, environment) ??
++    context.req.header("X-Model-Api-Key")?.trim();
++  if (!key)
++    return context.json(
++      { detail: `Add a ${provider} key in viewer Settings.` },
++      503,
++    );
++  const scanStart = performance.now();
++  const url = new URL(serverUrl);
++  url.pathname = `${url.pathname.replace(/\/+$/, "")}/cameras/${camera}`;
++  try {
++    const headers = new Headers({ "X-Rua-Client-Version": clientVersion });
++    if (bearerToken)
++      headers.set("Authorization", `Bearer ${await bearerToken()}`);
++    const frame = await fetch(url, {
++      headers,
++      redirect: "error",
++      signal: AbortSignal.timeout(10000),
++    });
++    if (
++      !frame.ok ||
++      !frame.headers.get("content-type")?.startsWith("image/jpeg")
++    )
++      return context.json(
++        { detail: "Camera unavailable. Check the feed and rescan." },
++        502,
++      );
++    const jpeg = await frame.arrayBuffer();
++    const detectionStart = performance.now();
++    const { tray, items } = await classifyWaste(
++      key,
++      jpeg,
++      context.req.raw.signal,
++      camera === "overhead" &&
++        url.pathname.endsWith(
++          "/robots/6c26bbfc-2d8c-4afb-9564-cd82db48e3c8/cameras/overhead",
++        ),
++    );
++    return context.json({
++      provider,
++      camera,
++      tray,
++      items,
++      cameraMs: Math.round(detectionStart - scanStart),
++      detectionMs: Math.round(performance.now() - detectionStart),
++      preview: `data:image/jpeg;base64,${Buffer.from(jpeg).toString("base64")}`,
++    });
++  } catch {
++    return context.json(
++      { detail: `Scan failed. Check the camera and ${provider} connection.` },
++      502,
++    );
++  }
++});
+ app.get("/api/cameras/:name", forwardServerApi);
+ app.get("/api/media/access-token", forwardServerApi);
+ app.get("/api/media/shared-cameras", forwardServerApi);
+diff --git a/examples/typescript/viewer/server/src/run-manager.ts b/examples/typescript/viewer/server/src/run-manager.ts
+index d56f4b7..907bc47 100644
+--- a/examples/typescript/viewer/server/src/run-manager.ts
++++ b/examples/typescript/viewer/server/src/run-manager.ts
+@@ -74,6 +74,17 @@ export class RunManager {
+     if (this.activeRun() !== null)
+       throw new RunConflictError("A run is already active");
+     const { promptImages, ...historyRequest } = request;
++    if (
++      request.taughtRoute &&
++      (request.arm !== request.taughtRoute.arm ||
++        request.arms ||
++        !request.cameras.length ||
++        request.settings.provider !== "openai" ||
++        request.settings.model !== "gpt-6.3-astra")
++    )
++      throw new RunSettingsError(
++        "Taught sorting needs the saved arm, a camera and GPT-6.3 Astra.",
++      );
+     const settings = resolveSettings(request.settings);
+     const { provider, model, reasoningEffort, inferenceMode } = settings;
+     const settingsProblem =
+@@ -204,6 +215,7 @@ export class RunManager {
+           arm: request.arm,
+           ...(request.arms ? { arms: request.arms } : {}),
+           task: request.task,
++          ...(request.taughtRoute ? { taughtRoute: request.taughtRoute } : {}),
+           ...(request.promptImages?.length
+             ? {
+                 referenceImagesJpeg: request.promptImages.map(
+diff --git a/examples/typescript/viewer/shared/run-api.ts b/examples/typescript/viewer/shared/run-api.ts
+index b633423..0b54970 100644
+--- a/examples/typescript/viewer/shared/run-api.ts
++++ b/examples/typescript/viewer/shared/run-api.ts
+@@ -6,6 +6,7 @@ import {
+   PROVIDERS,
+   REASONING_EFFORTS,
+ } from "../../agent/src/providers/types.js";
++import { taughtRoute } from "../../agent/src/taught-poses.js";
+ 
+ export const RUN_OUTPUT_LINE_LIMIT = 200;
+ export const RUN_STREAM_HEARTBEAT_EVENT = "heartbeat";
+@@ -32,6 +33,7 @@ export const motionLimitsSchema = z.object({
+ export type MotionLimits = z.output<typeof motionLimitsSchema>;
+ 
+ export const runRequestSchema = z.object({
++  taughtRoute: taughtRoute.optional(),
+   record: z.boolean().default(true),
+   motionLimits: motionLimitsSchema.optional(),
+   arm: z.string().min(1),
+diff --git a/examples/typescript/viewer/src/app/workspace.tsx b/examples/typescript/viewer/src/app/workspace.tsx
+index 158a1c0..a3be00b 100644
+--- a/examples/typescript/viewer/src/app/workspace.tsx
++++ b/examples/typescript/viewer/src/app/workspace.tsx
+@@ -35,6 +35,7 @@ import {
+   useControllerGroups,
+ } from "../features/control/controller-recovery.js";
+ import { ManualControl } from "../features/control/manual-control.js";
++import { TeachMode } from "../features/control/teach-mode.js";
+ import { HistoryPanel } from "../features/history/history-panel.js";
+ import {
+   RobotScene,
+@@ -283,6 +284,9 @@ export function WorkspaceApp({
+     setSelectedArm(name);
+   }
+ 
++  const teachArm = serverState?.arms.find(
++    (candidate) => candidate.arm === armName,
++  );
+   function selectControlMode(value: unknown): void {
+     if (value !== "agent" && value !== "manual") return;
+     if (
+@@ -589,6 +593,16 @@ export function WorkspaceApp({
+                   "Choose a control mode, then enable the arm."}
+               </p>
+             </div>
++            {teachArm && serverState?.robot && (
++              <TeachMode
++                key={JSON.stringify([serverState.robot, armName])}
++                arm={teachArm}
++                robot={serverState.robot}
++                locked={
++                  !connected || startingRun || runActive || changingArmPower
++                }
++              />
++            )}
+             <div hidden={controlMode !== "agent"}>
+               <AgentControl
+                 agent={agent}
+diff --git a/examples/typescript/viewer/src/features/agent/agent-control.tsx b/examples/typescript/viewer/src/features/agent/agent-control.tsx
+index 79c9976..d3d88df 100644
+--- a/examples/typescript/viewer/src/features/agent/agent-control.tsx
++++ b/examples/typescript/viewer/src/features/agent/agent-control.tsx
+@@ -28,6 +28,10 @@ import {
+   DEFAULT_OPENAI_MODEL,
+   DEFAULT_REASONING_EFFORT,
+ } from "../../../../agent/src/providers/types.js";
++import {
++  millimetres,
++  type TaughtRoute,
++} from "../../../../agent/src/taught-poses.js";
+ import {
+   inferenceModeSchema,
+   MAX_RUN_REQUEST_BYTES,
+@@ -46,6 +50,7 @@ import {
+   runStatusLine,
+ } from "../../run-logic.js";
+ import type { TraceSpan } from "../../span-time.js";
++import { savedPoses } from "../control/teach-mode.js";
+ import type {
+   AgentModelSelection,
+   AgentRunOptions,
+@@ -57,6 +62,7 @@ import {
+ } from "./prompt-image.js";
+ import { TaskThread, taskMessages } from "./task-thread.js";
+ import type { useAgentRun } from "./use-agent-run.js";
++import { WasteSorter } from "./waste-sorter.js";
+ 
+ const CUSTOM_MODEL_OPTION = "__custom__";
+ 
+@@ -70,7 +76,7 @@ export function AgentControl({
+   armName,
+   onRequestEnable,
+   armSelectionLocked = false,
+-  modelSelection,
++  modelSelection: preferredModel,
+   onModelSelectionChange,
+   runOptions,
+   onRunOptionsChange,
+@@ -108,6 +114,13 @@ export function AgentControl({
+       : (readBrowserStorageItemIfAvailable(storage, "hebbian-agent-task:v1") ??
+           "");
+   });
++  const [route, setRoute] = useState<TaughtRoute>();
++  const [sortingDraft, setSortingDraft] = useState(
++    task.startsWith("Waste sorting — Camera:"),
++  );
++  const modelSelection: AgentModelSelection = sortingDraft
++    ? { provider: "openai", model: "gpt-6.3-astra" }
++    : preferredModel;
+   const sendBlockerNotice = useRef<HTMLParagraphElement>(null);
+   const lastCompositionEnd = useRef<number | null>(null);
+   const {
+@@ -139,8 +152,12 @@ export function AgentControl({
+     : presetModel;
+   const supportsPersistent =
+     selectedProvider === "openai" && model === DEFAULT_OPENAI_MODEL;
+-  const reasoning =
+-    preferredReasoning === "persistent" && !supportsPersistent
++  const [sortingReasoning, setSortingReasoning] = useState<
++    AgentRunOptions["reasoning"]
++  >(preferredReasoning === "low" ? "low" : "medium");
++  const reasoning = sortingDraft
++    ? sortingReasoning
++    : preferredReasoning === "persistent" && !supportsPersistent
+       ? DEFAULT_REASONING_EFFORT
+       : preferredReasoning;
+   const inferenceModes = inferenceModeOptions(currentProvider?.provider);
+@@ -181,7 +198,16 @@ export function AgentControl({
+     unavailableArm?.mode === "disabled" ||
+     unavailableArm?.mode === "reconnected";
+   let unavailable = "";
+-  if (!serverState) {
++  if (
++    route &&
++    (route.robot !== serverState?.robot ||
++      route.arm !== form.arm ||
++      runArms.length !== 1 ||
++      !form.cameras)
++  ) {
++    unavailable =
++      "Select the taught arm and a camera, or clear the sorting draft.";
++  } else if (!serverState) {
+     unavailable = "Connect to the RUA server to start a task.";
+   } else if (status === "unreachable") {
+     unavailable = "Agent server unavailable.";
+@@ -288,6 +314,24 @@ export function AgentControl({
+ 
+   async function submitTask(): Promise<void> {
+     if (sendBlocker || decision.kind === "blocked") return;
++    if (route) {
++      try {
++        const latest = savedPoses(route.robot, route.arm);
++        if (
++          JSON.stringify(latest[route.destination]) !==
++            JSON.stringify(route.drop) ||
++          JSON.stringify(latest.Home) !== JSON.stringify(route.home)
++        ) {
++          setPromptImageError(
++            "The saved positions changed. Draft the sorting task again.",
++          );
++          return;
++        }
++      } catch {
++        setPromptImageError("Cannot read saved positions. Check Teach Mode.");
++        return;
++      }
++    }
+     const promptImages = runtime.thread.composer
+       .getState()
+       .attachments.flatMap((attachment) => {
+@@ -301,9 +345,11 @@ export function AgentControl({
+             ]
+           : [];
+       });
+-    const request = promptImages.length
+-      ? { ...decision.request, promptImages }
+-      : decision.request;
++    const request: RunRequest = {
++      ...decision.request,
++      ...(promptImages.length ? { promptImages } : {}),
++      ...(route ? { taughtRoute: route } : {}),
++    };
+     const requestSize = new TextEncoder().encode(
+       JSON.stringify(request),
+     ).byteLength;
+@@ -347,6 +393,60 @@ export function AgentControl({
+               <TaskThread />
+             </>
+           )}
++          {!settingsLocked && (
++            <WasteSorter
++              browserKey={agent.browserKey}
++              cameras={cameraNames.filter((name) => cameras[name] ?? true)}
++              onScanStart={() => {
++                if (
++                  sortingDraft &&
++                  task.startsWith("Waste sorting — Camera:")
++                ) {
++                  setTask("");
++                  setRoute(undefined);
++                  setSortingDraft(false);
++                }
++              }}
++              onDraft={(draft, bin) => {
++                setRoute(undefined);
++                setPromptImageError("");
++                if (
++                  serverState?.robot &&
++                  runArms.length === 1 &&
++                  bin !== "Manual review"
++                ) {
++                  try {
++                    const poses = savedPoses(serverState.robot, form.arm);
++                    const drop = poses[bin];
++                    if (drop)
++                      setRoute({
++                        robot: serverState.robot,
++                        arm: form.arm,
++                        destination: bin,
++                        drop,
++                        home: poses.Home,
++                      });
++                  } catch {
++                    setPromptImageError(
++                      "Could not read taught positions. Check Teach Mode.",
++                    );
++                    return;
++                  }
++                }
++                setSortingDraft(true);
++                setTask(draft);
++              }}
++            />
++          )}
++          {route && (
++            <p role="status" className="text-sm">
++              Taught {route.destination} · XYZ{" "}
++              {millimetres(route.drop).join(", ")} mm. Check the path and bin
++              before sending. Editing the task removes this pose.
++              {route.home &&
++                " Prepare for Pickup checks the gripper first and may move the empty arm to Home before pickup."}
++            </p>
++          )}
+           <ComposerPrimitive.Root
+             aria-label="Run a task"
+             className="grid gap-3"
+@@ -418,6 +518,8 @@ export function AgentControl({
+                 onChange={(event) => {
+                   const taskDraft = event.currentTarget.value;
+                   setTask(taskDraft);
++                  setRoute(undefined);
++                  if (!taskDraft.trim()) setSortingDraft(false);
+                   const storage = browserStorageIfAvailable("localStorage");
+                   if (storage !== null) {
+                     writeBrowserStorageItemIfAvailable(
+@@ -563,9 +665,15 @@ export function AgentControl({
+                 </a>
+               )}
+             </div>
++            {sortingDraft && (
++              <p className="text-sm">
++                Sorting uses GPT-6.3 Astra. Clear the task to choose another
++                model.
++              </p>
++            )}
+             <fieldset
+               className="grid gap-4 border-0 sm:grid-cols-2"
+-              disabled={settingsLocked}
++              disabled={settingsLocked || sortingDraft}
+             >
+               <legend className="sr-only">Model selection</legend>
+               <label htmlFor="agent-provider">
+@@ -677,14 +785,17 @@ export function AgentControl({
+                     <NativeSelect
+                       id="agent-reasoning"
+                       value={reasoning}
+-                      onChange={(event) =>
+-                        onRunOptionsChange({
+-                          ...runOptions,
+-                          reasoning: reasoningEffortSchema.parse(
+-                            event.currentTarget.value,
+-                          ),
+-                        })
+-                      }
++                      onChange={(event) => {
++                        const next = reasoningEffortSchema.parse(
++                          event.currentTarget.value,
++                        );
++                        if (sortingDraft) setSortingReasoning(next);
++                        else
++                          onRunOptionsChange({
++                            ...runOptions,
++                            reasoning: next,
++                          });
++                      }}
+                     >
+                       <NativeSelectOption value="low">Low</NativeSelectOption>
+                       <NativeSelectOption value="medium">
+diff --git a/examples/typescript/viewer/tests/agent-control.test.ts b/examples/typescript/viewer/tests/agent-control.test.ts
+index 041fdef..55e494c 100644
+--- a/examples/typescript/viewer/tests/agent-control.test.ts
++++ b/examples/typescript/viewer/tests/agent-control.test.ts
+@@ -5,9 +5,12 @@ import { act, type ComponentProps, createElement } from "react";
+ import { createRoot, type Root } from "react-dom/client";
+ import { afterEach, beforeEach, expect, test, vi } from "vitest";
+ import { AgentControl } from "../src/features/agent/agent-control.js";
++import { savedPoses, TeachMode } from "../src/features/control/teach-mode.js";
+ import { readViewerPreferencesOrDefault } from "../src/features/settings/preferences.js";
+ import { useViewerPreferences } from "../src/features/settings/use-viewer-preferences.js";
++import { viewerFeedback } from "../src/live-feedback.js";
+ import type { RunRequest } from "../src/run-logic.js";
++import { serverConnection } from "../src/viewer-connection.js";
+ 
+ const serverState: RobotState = {
+   arms: [
+@@ -39,7 +42,7 @@ const serverState: RobotState = {
+   jaw_closing_axis: "x",
+   joint_names: ["joint"],
+   max_joint_speed: 1,
+-  robot: null,
++  robot: "fixture-robot",
+   surface_guard: null,
+ };
+ 
+@@ -496,3 +499,162 @@ test("switching from Astra with Persistent selected lets the viewer send with Hi
+   await selectOption(modelSelect(), "GPT-6.3 Astra");
+   expect(reasoningSelect.value).toBe("persistent");
+ });
++
++test.each(["high", "medium"] as const)(
++  "OpenAI %s confidence draft requires Send and uses Astra with the taught bin",
++  async (confidence) => {
++    const review = confidence === "medium";
++    const bin = review ? "TRASH" : "UTENSILS";
++    const item = review ? "food waste" : "cup";
++    const requests: RunRequest[] = [];
++    const drop = { position: [0.15, 0.1, 0.12], quaternion: [0, 1, 0, 0] };
++    localStorage.setItem(
++      'rua.teach.v1.["fixture-robot","follower"]',
++      JSON.stringify({ [bin]: drop }),
++    );
++    localStorage.setItem("rua.viewer.keys.gemini", "fixture");
++    await mountAgentControl(requests);
++    await selectOption(providerSelect(), "Gemini");
++    const originalFetch = globalThis.fetch;
++    try {
++      globalThis.fetch = async (url, init) => {
++        expect(String(url)).toContain("?provider=openai");
++        expect(new Headers(init?.headers).has("X-Model-Api-Key")).toBe(false);
++        return Response.json({
++          preview: "data:image/jpeg;base64,AA==",
++          tray: [
++            { x: 0, y: 0 },
++            { x: 100, y: 0 },
++            { x: 100, y: 100 },
++            { x: 0, y: 100 },
++          ],
++          items: [
++            {
++              id: 1,
++              top: 10,
++              left: 10,
++              right: 50,
++              bottom: 50,
++              item,
++              classificationConfidence: confidence,
++              classificationReason: "Distinctive texture",
++              graspability: "clear",
++              graspReason: "Accessible edge",
++              task: review ? null : "Sort one cup.",
++              approvalTask: review
++                ? "Operator confirmed the item label only. Sort one food waste."
++                : null,
++              bin,
++              location: "top left",
++            },
++          ],
++        });
++      };
++      const button = (text: string) => {
++        const match = Array.from(view.querySelectorAll("button")).find(
++          (element) => element.textContent === text,
++        );
++        if (!match) throw new Error(text);
++        return match;
++      };
++      await act(async () => button("Scan waste").click());
++      expect(view.textContent).toContain("Distinctive texture");
++      expect(view.textContent).toContain("Accessible edge");
++      const label = review
++        ? "Approve food waste → TRASH"
++        : "Draft sorting task";
++      await act(async () => button(label).click());
++      if (review) {
++        expect(view.textContent).not.toContain("Draft sorting task");
++        expect(requests).toHaveLength(0);
++        await act(async () => button("Scan waste").click());
++        expect(requireControl<HTMLTextAreaElement>("textarea").value).toBe("");
++        await act(async () => button(label).click());
++      }
++      expect(requests).toHaveLength(0);
++      await act(async () => startButton().click());
++      expect(requests[0]?.settings).toMatchObject({
++        provider: "openai",
++        model: "gpt-6.3-astra",
++        reasoningEffort: "medium",
++      });
++      expect(requests[0]?.task).toContain(`Sort one ${item}.`);
++      expect(requests[0]?.taughtRoute).toMatchObject({
++        destination: bin,
++        drop,
++        arm: "follower",
++        robot: "fixture-robot",
++      });
++    } finally {
++      globalThis.fetch = originalFetch;
++    }
++  },
++);
++
++test("Teach Mode captures a stationary pose and saves only after a successful preview", async () => {
++  const base = serverState.arms[0];
++  if (!base) throw new Error("Missing fixture");
++  const pose = { position: [0.21, -0.12, 0.16], quaternion: [0, 1, 0, 0] };
++  const orientation = { approach: [0, 0, -1], jaw_yaw_radians: 0 };
++  const arm = {
++    ...base,
++    tool: {
++      ...pose,
++      model_points: [],
++      orientation: {
++        ...orientation,
++        jaw_yaw_reference: "world_x" as const,
++        goal: null,
++        radians_from_down: 0,
++      },
++    },
++  };
++  const feedback = vi
++    .spyOn(viewerFeedback, "hasRecentSample")
++    .mockReturnValue(true);
++  const preview = vi.spyOn(serverConnection, "preview").mockResolvedValue({
++    status: "projected",
++    projection: {
++      requested: null,
++      jaw_yaw_ranges: [],
++      calculation_milliseconds: 1,
++      outcome: {
++        kind: "projected",
++        within_tolerance: true,
++        pose: {
++          ...pose,
++          joints: [0, 0, 0, 0, 0],
++          orientation,
++          position_error_meters: 0,
++        },
++      },
++    },
++  });
++  await act(async () => {
++    root = createRoot(view);
++    root.render(
++      createElement(TeachMode, { arm, robot: "test", locked: false }),
++    );
++  });
++  const capture = requireControl<HTMLButtonElement>('[aria-label="Capture A"]');
++  const button = (text: string) => {
++    const match = Array.from(view.querySelectorAll("button")).find(
++      (element) => element.textContent === text,
++    );
++    if (!match) throw new Error(text);
++    return match;
++  };
++  await act(async () => capture.click());
++  expect(button("Save configuration").disabled).toBe(true);
++  await act(async () => button("Validate positions").click());
++  expect(preview).toHaveBeenCalledWith("follower", {
++    position: pose.position,
++    orientation: { kind: "quaternion", quaternion: pose.quaternion },
++  });
++  await act(async () => button("Save configuration").click());
++  expect(savedPoses("test", "follower")).toEqual({ A: pose });
++  expect(savedPoses("another", "follower")).toEqual({});
++  feedback.mockReturnValue(false);
++  await act(async () => capture.click());
++  expect(view.textContent).toContain("Wait for fresh");
++});

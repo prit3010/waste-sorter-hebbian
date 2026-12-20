@@ -7,6 +7,14 @@ bowl or burger box, throw it into a trash bin, then throw the container away.
 They plug into the RUA browser viewer. You type the task in the viewer as usual,
 starting it with `/clear-tray`.
 
+## Sort one item with the viewer
+
+For a supervised pick, install the [sorting skills](skills/README.md) after
+the prompt loader. Scan the taped tray, review the category and grip, then
+send one task using saved bin positions. Empty cups and utensils go to
+UTENSILS. Food waste goes to TRASH. The existing `/clear-tray` preset has its
+own container-clearing procedure.
+
 ## What's in this repository
 
 ```
