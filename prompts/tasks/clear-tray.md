@@ -91,7 +91,10 @@ held and lifted. Otherwise retry job 1 with an adjusted grasp.
    [411.9, -159.0, 90.3], or for cutlery the utensils cutlery container
    [198.6, -204.1, 83.1].
 6. Same pose, open the gripper at least 0.3 wider than the grasp opening.
-7. Go straight to Home [205.8, 90.4, 201.6].
+7. Immediately return straight to Home in joint space using
+   `joints_degrees: [-28.2, -26.9, -22.3, 102.4, -86.1]` at
+   `max_joint_speed_degrees_per_second: 143` (same job, no extra pause or
+   intermediate waypoint; fallback pose `[205.8, 90.4, 201.6]`).
 
 Do not spend a turn checking the drop. Go on to the next item; act only if the
 next turn's images show the item outside the bin.
