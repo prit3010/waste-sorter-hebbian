@@ -70,6 +70,10 @@ class Track:
     confidence: float
     # Normalized [ymin, xmin, ymax, xmax] in 0..1000
     box_2d: list[float]
+    # On-object grasp centroid [x_norm, y_norm] in 0..1000 (from mask distance transform)
+    grasp_norm: list[float] | None = None
+    # Simplified segmentation contour [[x_norm, y_norm], ...] in 0..1000
+    mask_poly_norm: list[list[float]] | None = None
     template_gray: np.ndarray | None = None
     last_score: float = 1.0
     updated_at: float = field(default_factory=time.time)
@@ -146,12 +150,22 @@ class FastBoxTracker:
                 matched_old.add(best_id)
 
             tpl = self._crop_template(gray, box)
+            raw_grasp = det.get("grasp_norm")
+            grasp_norm = (
+                [float(raw_grasp[0]), float(raw_grasp[1])]
+                if isinstance(raw_grasp, list) and len(raw_grasp) == 2
+                else None
+            )
+            raw_poly = det.get("mask_poly_norm")
+            mask_poly = raw_poly if isinstance(raw_poly, list) and len(raw_poly) >= 3 else None
             next_tracks.append(
                 Track(
                     id=track_id,
                     label=label,
                     confidence=conf,
                     box_2d=box,
+                    grasp_norm=grasp_norm,
+                    mask_poly_norm=mask_poly,
                     template_gray=tpl,
                 )
             )
@@ -208,9 +222,22 @@ class FastBoxTracker:
             ]
             # Smooth update to prevent micro-jitter when objects are stationary
             alpha = 0.72
+            old_box = tr.box_2d
             tr.box_2d = [
-                alpha * n + (1.0 - alpha) * o for n, o in zip(new_box, tr.box_2d)
+                alpha * n + (1.0 - alpha) * o for n, o in zip(new_box, old_box)
             ]
+            dy = ((tr.box_2d[0] + tr.box_2d[2]) - (old_box[0] + old_box[2])) * 0.5
+            dx = ((tr.box_2d[1] + tr.box_2d[3]) - (old_box[1] + old_box[3])) * 0.5
+            if tr.grasp_norm is not None:
+                tr.grasp_norm = [
+                    max(0.0, min(1000.0, tr.grasp_norm[0] + dx)),
+                    max(0.0, min(1000.0, tr.grasp_norm[1] + dy)),
+                ]
+            if tr.mask_poly_norm is not None:
+                tr.mask_poly_norm = [
+                    [max(0.0, min(1000.0, p[0] + dx)), max(0.0, min(1000.0, p[1] + dy))]
+                    for p in tr.mask_poly_norm
+                ]
             tr.updated_at = time.time()
 
         return self.tracks
@@ -263,7 +290,11 @@ def serialize_tracks(
         y1 = round(ymin / 1000.0 * height, 1)
         x2 = round(xmax / 1000.0 * width, 1)
         y2 = round(ymax / 1000.0 * height, 1)
-        cx, cy = round((x1 + x2) / 2.0, 1), round((y1 + y2) / 2.0, 1)
+        if tr.grasp_norm is not None:
+            cx = round(tr.grasp_norm[0] / 1000.0 * width, 1)
+            cy = round(tr.grasp_norm[1] / 1000.0 * height, 1)
+        else:
+            cx, cy = round((x1 + x2) / 2.0, 1), round((y1 + y2) / 2.0, 1)
         entry: dict[str, Any] = {
             "id": tr.id,
             "label": tr.label,
@@ -403,10 +434,19 @@ def draw_overlay(
         y1 = max(0, min(h - 1, int(round(ymin / 1000.0 * h))))
         x2 = max(0, min(w - 1, int(round(xmax / 1000.0 * w))))
         y2 = max(0, min(h - 1, int(round(ymax / 1000.0 * h))))
-        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+        if tr.grasp_norm is not None:
+            cx = max(0, min(w - 1, int(round(tr.grasp_norm[0] / 1000.0 * w))))
+            cy = max(0, min(h - 1, int(round(tr.grasp_norm[1] / 1000.0 * h))))
+        else:
+            cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+
+        if tr.mask_poly_norm is not None and len(tr.mask_poly_norm) >= 3:
+            mpts = poly_to_px(tr.mask_poly_norm, w, h)
+            cv2.polylines(out, [mpts], isClosed=True, color=color, thickness=1, lineType=cv2.LINE_AA)
 
         cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
-        cv2.circle(out, (cx, cy), 4, color, -1)
+        cv2.circle(out, (cx, cy), 6, (0, 0, 0), -1, lineType=cv2.LINE_AA)
+        cv2.circle(out, (cx, cy), 4, color, -1, lineType=cv2.LINE_AA)
 
         tag = f"#{tr.id} {tr.label} {int(round(tr.confidence * 100))}%"
         world_xy = project_xy(H, float(cx), float(cy), (w, h), calib_size)
@@ -525,7 +565,7 @@ async def call_openai_detect(
     model: str,
     classes: list[str],
     roi: list[list[float]] | None = None,
-    candidate_boxes_norm: list[list[float]] | None = None,
+    candidates: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], float]:
     crop, ry1_n, rx1_n, ry2_n, rx2_n = crop_with_poly(bgr, roi)
 
@@ -534,16 +574,17 @@ async def call_openai_detect(
     roi_w = max(1.0, rx2_n - rx1_n)
 
     # Set-of-Mark: draw tight local-YOLO candidate boxes (#1..#N) so gpt-5.4 labels pixel-exact boxes
-    som_boxes_norm: dict[int, list[float]] = {}
+    som_candidates: dict[int, dict[str, Any]] = {}
     vis = crop.copy()
-    if candidate_boxes_norm:
-        for idx, b in enumerate(candidate_boxes_norm[:12], start=1):
+    if candidates:
+        for idx, cand in enumerate(candidates[:12], start=1):
+            b = cand["box_2d"]
             by1, bx1, by2, bx2 = b
             px1 = max(0, min(cw - 1, int(round(((bx1 - rx1_n) / roi_w) * cw))))
             py1 = max(0, min(ch - 1, int(round(((by1 - ry1_n) / roi_h) * ch))))
             px2 = max(px1 + 2, min(cw, int(round(((bx2 - rx1_n) / roi_w) * cw))))
             py2 = max(py1 + 2, min(ch, int(round(((by2 - ry1_n) / roi_h) * ch))))
-            som_boxes_norm[idx] = b
+            som_candidates[idx] = cand
             cv2.rectangle(vis, (px1, py1), (px2, py2), (0, 255, 255), 2)
             cv2.putText(
                 vis,
@@ -574,15 +615,16 @@ async def call_openai_detect(
         raise RuntimeError("Failed to encode JPEG frame")
     b64 = base64.b64encode(buf.tobytes()).decode("ascii")
 
-    if som_boxes_norm:
+    if som_candidates:
         prompt = (
             f"This cropped tray image is {rw}px wide (x: 0..{rw}) by {rh}px tall (y: 0..{rh}). "
-            f"Yellow numbered boxes #1..#{len(som_boxes_norm)} mark candidate objects. "
+            f"Yellow numbered boxes #1..#{len(som_candidates)} mark candidate objects. "
             f"Categories: {', '.join(classes)}. "
             "Return JSON with two keys:\n"
             '1. "box_labels": object mapping each box number string (e.g. "1") to either one of the categories OR "ignore" (for robot arm, tray border, shadows, or duplicate boxes).\n'
             '2. "extra_detections": list of any clearly visible items NOT covered by a yellow box (such as a clear fork/spoon), each as '
-            f'{{"label": str, "confidence": float, "x1": int (0..{rw}), "y1": int (0..{rh}), "x2": int (0..{rw}), "y2": int (0..{rh})}}.'
+            f'{{"label": str, "confidence": float, "x1": int (0..{rw}), "y1": int (0..{rh}), "x2": int (0..{rw}), "y2": int (0..{rh}), "gx": int, "gy": int}} '
+            "where (gx, gy) is a grasp point directly ON the solid body of the item (not empty tray space)."
         )
     else:
         prompt = (
@@ -590,7 +632,8 @@ async def call_openai_detect(
             f"Detect all visible items inside the tray from: {', '.join(classes)}. "
             "Ignore the robot gripper/arm and the cardboard tray border itself. "
             'Return JSON: {"extra_detections": [{"label": str, "confidence": float, '
-            f'"x1": int (0..{rw}), "y1": int (0..{rh}), "x2": int (0..{rw}), "y2": int (0..{rh})}}]}}.'
+            f'"x1": int (0..{rw}), "y1": int (0..{rh}), "x2": int (0..{rw}), "y2": int (0..{rh}), "gx": int, "gy": int}}]}} '
+            "where (gx, gy) is a grasp point directly ON the solid body of the item."
         )
 
     body: dict[str, Any] = {
@@ -635,14 +678,18 @@ async def call_openai_detect(
                 idx = int(str(k).lstrip("#"))
             except ValueError:
                 continue
-            if idx in som_boxes_norm:
-                valid.append(
-                    {
-                        "label": lbl,
-                        "confidence": 0.95,
-                        "box_2d": som_boxes_norm[idx],
-                    }
-                )
+            if idx in som_candidates:
+                cand = som_candidates[idx]
+                det_entry: dict[str, Any] = {
+                    "label": lbl,
+                    "confidence": 0.95,
+                    "box_2d": cand["box_2d"],
+                }
+                if cand.get("grasp_norm") is not None:
+                    det_entry["grasp_norm"] = cand["grasp_norm"]
+                if cand.get("mask_poly_norm") is not None:
+                    det_entry["mask_poly_norm"] = cand["mask_poly_norm"]
+                valid.append(det_entry)
 
     extras = (
         raw.get("extra_detections")
@@ -668,13 +715,19 @@ async def call_openai_detect(
                 ry1_n + (y2 / rh) * roi_h,
                 rx1_n + (x2 / rw) * roi_w,
             ]
-            valid.append(
-                {
-                    "label": raw_label,
-                    "confidence": float(item.get("confidence", 0.9)),
-                    "box_2d": mapped,
-                }
-            )
+            extra_entry: dict[str, Any] = {
+                "label": raw_label,
+                "confidence": float(item.get("confidence", 0.9)),
+                "box_2d": mapped,
+            }
+            if "gx" in item and "gy" in item:
+                gx = max(x1, min(x2, float(item["gx"])))
+                gy = max(y1, min(y2, float(item["gy"])))
+                extra_entry["grasp_norm"] = [
+                    rx1_n + (gx / rw) * roi_w,
+                    ry1_n + (gy / rh) * roi_h,
+                ]
+            valid.append(extra_entry)
     return valid, elapsed_ms
 
 
@@ -769,7 +822,8 @@ class LocalYoloeDetector:
         if result.boxes is None:
             return valid, elapsed_ms
 
-        for box in result.boxes:
+        masks_data = result.masks.data if result.masks is not None else None
+        for idx, box in enumerate(result.boxes):
             x1, y1, x2, y2 = [float(v) for v in box.xyxy[0].tolist()]
             area_ratio = ((x2 - x1) * (y2 - y1)) / crop_area
             # Filter out giant boxes that cover the whole tray/background or tiny noise
@@ -786,13 +840,40 @@ class LocalYoloeDetector:
                 ry1_n + (y2 / ch) * roi_h,
                 rx1_n + (x2 / cw) * roi_w,
             ]
-            valid.append(
-                {
-                    "label": label,
-                    "confidence": round(conf, 3),
-                    "box_2d": mapped,
-                }
-            )
+            entry: dict[str, Any] = {
+                "label": label,
+                "confidence": round(conf, 3),
+                "box_2d": mapped,
+            }
+            if masks_data is not None and idx < len(masks_data):
+                m = masks_data[idx].cpu().numpy()
+                m_resized = cv2.resize(m, (cw, ch), interpolation=cv2.INTER_LINEAR)
+                mask_u8 = (m_resized > 0.5).astype(np.uint8)
+                # Pole of inaccessibility: deepest interior point guaranteed ON the object
+                dist = cv2.distanceTransform(mask_u8, cv2.DIST_L2, 5)
+                _, max_val, _, max_loc = cv2.minMaxLoc(dist)
+                if max_val > 0.0:
+                    gx_crop, gy_crop = float(max_loc[0]), float(max_loc[1])
+                    entry["grasp_norm"] = [
+                        rx1_n + (gx_crop / cw) * roi_w,
+                        ry1_n + (gy_crop / ch) * roi_h,
+                    ]
+                    contours, _ = cv2.findContours(
+                        mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                    )
+                    if contours:
+                        largest = max(contours, key=cv2.contourArea)
+                        eps = max(1.5, 0.012 * cv2.arcLength(largest, True))
+                        approx = cv2.approxPolyDP(largest, eps, True)
+                        if len(approx) >= 3:
+                            entry["mask_poly_norm"] = [
+                                [
+                                    round(rx1_n + (float(pt[0][0]) / cw) * roi_w, 1),
+                                    round(ry1_n + (float(pt[0][1]) / ch) * roi_h, 1),
+                                ]
+                                for pt in approx
+                            ]
+            valid.append(entry)
         return valid, elapsed_ms
 
 
@@ -1004,7 +1085,6 @@ class RealtimeTrackerService:
                             cand_dets, _ = await asyncio.to_thread(
                                 self.local_detector.detect_sync, frame_copy, self.roi
                             )
-                            cand_boxes = [d["box_2d"] for d in cand_dets]
                             detections, ms = await call_openai_detect(
                                 http,
                                 frame_copy,
@@ -1012,7 +1092,7 @@ class RealtimeTrackerService:
                                 self.openai_model,
                                 self.classes,
                                 self.roi,
-                                candidate_boxes_norm=cand_boxes,
+                                candidates=cand_dets,
                             )
                             used_backend = f"som+openai:{self.openai_model}"
                         except Exception as err:
