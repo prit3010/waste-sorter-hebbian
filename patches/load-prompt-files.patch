@@ -1,0 +1,53 @@
+diff --git a/examples/typescript/agent/src/loop.ts b/examples/typescript/agent/src/loop.ts
+index 7cfa0048..47cd9489 100644
+--- a/examples/typescript/agent/src/loop.ts
++++ b/examples/typescript/agent/src/loop.ts
+@@ -312,7 +312,10 @@ async function runLoop(
+   const settings: ConversationSettings = {
+     tracerProvider: environment.tracerProvider,
+     model: config.model,
+-    systemPrompt: systemPrompt(JSON.stringify(await robot.context())),
++    systemPrompt: systemPrompt(
++      JSON.stringify(await robot.context()),
++      config.task,
++    ),
+     tools: [
+       ...robot.tools.map((tool) => ({
+         name: tool.name,
+diff --git a/examples/typescript/agent/src/tools.ts b/examples/typescript/agent/src/tools.ts
+index 289d7f05..93e6eb84 100644
+--- a/examples/typescript/agent/src/tools.ts
++++ b/examples/typescript/agent/src/tools.ts
+@@ -1,3 +1,4 @@
++import { existsSync, readFileSync } from "node:fs";
+ import { z } from "zod";
+ import type { ToolSpec } from "./providers/types.js";
+ 
+@@ -111,6 +112,25 @@ outside tolerance. Its completion detail describes the remaining error, which
+ does not identify the cause on its own. Use the outcome and observations to
+ decide whether to revise the target or finish.`;
+ 
+-export function systemPrompt(robotContext: string): string {
+-  return `Use the robot tools to carry out the task. You are operating in a supervised development workspace. Robot context: ${robotContext}\n\n${AGENT_INSTRUCTIONS}`;
++const PROMPTS_DIRECTORY = new URL("../prompts/", import.meta.url);
++
++function readPrompt(path: string): string | null {
++  const url = new URL(path, PROMPTS_DIRECTORY);
++  return existsSync(url) ? readFileSync(url, "utf8").trim() : null;
++}
++
++// A task starting with "/name" also loads prompts/tasks/name.md.
++// Files are read per run, so edits apply to the next run without a restart.
++// Robot context comes last: it is the only part that changes between runs.
++export function systemPrompt(robotContext: string, task = ""): string {
++  const preset = /^\/([\w-]+)/.exec(task.trim())?.[1];
++  return [
++    "Use the robot tools to carry out the task. You are operating in a supervised development workspace.",
++    AGENT_INSTRUCTIONS,
++    readPrompt("system.md"),
++    preset ? readPrompt(`tasks/${preset}.md`) : null,
++    `Robot context: ${robotContext}`,
++  ]
++    .filter((part): part is string => Boolean(part))
++    .join("\n\n");
+ }
